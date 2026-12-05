@@ -2,6 +2,8 @@
 
 Nothing is stored: every download goes to a temporary folder that is deleted afterwards. The sources
 run through the same connectors as the scheduled pipeline, for one ad hoc location called "point".
+The one exception is SMN WRF, which is read from a store prepared beforehand once per run
+(`gotime-data prepare smn_wrf`); not prepared, stale or outside the domain -> ECMWF takes over.
 
 Sources for Argentina (docs/data-sources.md section 11):
   weather        SMN WRF, 4 km, hourly, 0-72 h (T and wind debiased by SMN)   fallback: ECMWF IFS 0.1 deg
@@ -129,6 +131,10 @@ def lookup(
     def attempt(name: str, job) -> bool:
         try:
             batch = job()
+        except (smn_wrf.NotPrepared, smn_wrf.Stale, smn_wrf.OutsideDomain) as exc:  # expected: say why
+            log.info("point lookup: %s: %s", name, exc)
+            status[name] = str(exc)
+            return False
         except Exception as exc:  # one failing source must not stop the others
             log.warning("point lookup: %s failed: %s", name, exc)
             status[name] = f"failed: {type(exc).__name__}: {exc}"[:300]
@@ -141,13 +147,15 @@ def lookup(
         site_frames.append(batch.sites)
         return True
 
+    # SMN WRF reads the prepared store under the real storage root (`gotime-data prepare smn_wrf`),
+    # so it runs before the temporary root is set.
+    smn_ok = attempt("smn_wrf", lambda: smn_wrf.read_point(POINT_ID, loc, now))
     with tempfile.TemporaryDirectory(prefix="gotime-point-") as tmp:
         with temporary_storage(Path(tmp)), only_location(POINT_ID, loc):
-            lead = min(hours, smn_wrf.MAX_LEAD)
-            if not attempt("smn_wrf", lambda: smn_wrf.to_points(smn_wrf.fetch(now, max_lead=lead))):
-                attempt("ecmwf_ifs", lambda: ecmwf.to_points(ecmwf.fetch(now)))
-            else:
+            if smn_ok:
                 status["ecmwf_ifs"] = "skipped: SMN WRF answered (ECMWF is the fallback)"
+            else:
+                attempt("ecmwf_ifs", lambda: ecmwf.to_points(ecmwf.fetch(now)))
             attempt("cams_global", lambda: cams_global.to_points(cams_global.fetch(now, [POINT_ID])))
             if openaq:
                 attempt("openaq", lambda: openaq_source.to_points(openaq_source.fetch(now, POINT_ID)))

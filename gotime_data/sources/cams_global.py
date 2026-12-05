@@ -158,11 +158,12 @@ def to_points(raw: Path) -> Batch:
             xr.open_dataset(raw / f"{loc_id}_level137.nc") as lev,
         ):
             for site_id, cell in cells_to_store(sfc.latitude.values, sfc.longitude.values, loc, lsm, loc_id):
-                share = f" (land {cell.land_fraction})" if cell.land_fraction is not None else ""
+                share = f", land {cell.land_fraction}" if cell.land_fraction is not None else ""
+                km = float(grid.distance_km(loc["lat"], loc["lon"], cell.lat, cell.lon))
                 sites.append(
                     [
                         site_id,
-                        f"{cell.method} to {loc['lat']}, {loc['lon']}{share}",
+                        f"{cell.method} to {loc['lat']}, {loc['lon']} ({km:.1f} km{share})",
                         cell.lat,
                         cell.lon,
                         "grid",

@@ -1,34 +1,41 @@
 """SMN WRF: the Argentine weather service's 4 km forecast over southern South America (no key).
 
-Public bucket smn-ar-wrf (AWS us-west-2). Runs 00/06/12/18 UTC, one NetCDF (CF) file per forecast hour,
-0-72 h, on a Lambert conformal grid of 1249 x 999 points with 2-D lat/lon arrays. The domain covers
-Argentina, Chile, Uruguay, Paraguay and parts of Bolivia and Brazil. T2 and magViento10 are debiased by
-SMN against surface stations (raw model values when that step fails). Licence: CC BY 2.5 Argentina.
-Layout and variables: docs/data-sources.md section 11.
+Public bucket smn-ar-wrf (AWS us-west-2). Runs 00/06/12/18 UTC (we use 00 and 12), one NetCDF file per
+forecast hour, 0-72 h, on a Lambert conformal grid of 1249 x 999 points with 2-D lat/lon arrays. T2 and
+magViento10 are debiased by SMN against surface stations. Licence: CC BY 2.5 Argentina.
+Layout, variables and live findings: docs/data-sources.md section 11.
 
-fetch(): for each location inside the domain, find the nearest grid point once (from the lat/lon arrays
-of the step-0 file), then read only a 3 x 3 window around it from every hourly file, by HTTP range
-requests through a small block cache (RangeFile). A whole field is never downloaded on purpose; the bytes
-actually read per cycle are logged and kept in the manifest, because they depend on SMN's chunking.
+Why a prepared store: SMN keeps every variable as ONE compressed chunk covering the whole grid, so even
+a single grid point needs the whole field (measured 5 Dec 2026: a 72 h lookup by range reads read
+1.8 GB). So we download each run once and rewrite it in small tiles:
 
-to_points(): canonical rows at the centre point. T2, HR2 and magViento10 are instant values at the file
-time. PP is the sum over the hour ending at the file time, and ACSWDNB is accumulated since the run
-start; both are stored at the START of their hour, as for KNMI and ERA5.
+prepare()      download the 73 hourly files one at a time (each raw file deleted right after it is
+               cropped), keep our five variables, crop to mainland Argentina and write one NetCDF per
+               run with 64 x 64 point tiles holding all 73 hours. Keeps the newest run plus one spare.
+read_point()   rows for one location from the newest prepared run: reads one tile per variable.
+               No prepared run, or one older than MAX_AGE, raises NotPrepared / Stale so the caller
+               can fall back to ECMWF.
+
+Stored values are SMN's raw values. On read: T2, HR2 and magViento10 are instant values at the file
+time; HR2 above 100 % is capped and the row's method says so. PP is the sum over the hour ending at
+the file time (its long_name says "Accumulated", but the values are per hour), and ACSWDNB is
+accumulated since the run start; both are stored at the START of their hour, as for KNMI and ERA5.
 """
 
-import io
 import logging
+import os
+import shutil
 from pathlib import Path
 
+import h5py
 import httpx
 import numpy as np
 import pandas as pd
-import xarray as xr
 
 from .. import convert, grid
-from ..config import locations
+from ..config import raw_dir
 from ..schema import SITE_COLUMNS, Batch
-from ._common import batch_dir, cycle_rows, now_utc, read_manifest, rows, utc, write_manifest
+from ._common import cycle_rows, now_utc, rows, utc
 from .ecmwf import get_with_retry
 
 log = logging.getLogger(__name__)
@@ -36,16 +43,27 @@ log = logging.getLogger(__name__)
 NAME = "smn_wrf"
 BASE_URL = "https://smn-ar-wrf.s3.us-west-2.amazonaws.com"
 MAX_LEAD = 72
+RUN_HOURS = (0, 12)
 VARIABLES = ["T2", "HR2", "magViento10", "PP", "ACSWDNB"]
-# Grid spacing is about 4 km, so the nearest point of a location inside the domain is at most ~3 km away.
+CROP = (-55.1, -21.7, -73.6, -53.6)  # mainland Argentina: lat_min, lat_max, lon_min, lon_max
+TILE = 64  # points per tile side; one tile holds all 73 hours
+KEEP_RUNS = 2  # newest run plus one spare
+MAX_AGE = pd.Timedelta(hours=24)  # from the run (issue) time
+# Grid spacing is 4 km, so the nearest point of a location inside the crop is at most ~3 km away.
 MAX_CELL_DISTANCE_KM = 5.0
-WINDOW = 1  # points on each side of the centre point (3 x 3 window)
-BLOCK_SIZE = 1 << 20  # 1 MiB per range request
 ATTRIBUTION = "Servicio Meteorologico Nacional (SMN-Arg), WRF deterministic forecast, CC BY 2.5 AR"
 
 
 class OutsideDomain(ValueError):
-    """The location is not covered by the SMN WRF grid."""
+    """The location is not covered by the prepared SMN WRF crop."""
+
+
+class NotPrepared(RuntimeError):
+    """No prepared SMN WRF run exists (run `gotime-data prepare smn_wrf`)."""
+
+
+class Stale(RuntimeError):
+    """The newest prepared SMN WRF run is older than MAX_AGE."""
 
 
 def file_path(run: pd.Timestamp, lead: int) -> str:
@@ -53,65 +71,143 @@ def file_path(run: pd.Timestamp, lead: int) -> str:
     return f"/DATA/WRF/DET/{run:%Y/%m/%d/%H}/WRFDETAR_01H_{run:%Y%m%d}_{run:%H}_{lead:03d}.nc"
 
 
-class RangeFile(io.RawIOBase):
-    """A read-only file over HTTP: reads are served from 1 MiB blocks fetched with Range requests.
+def store_dir() -> Path:
+    """Local folder of the prepared runs: <root>/prepared/smn_wrf/."""
+    return raw_dir().parent / "prepared" / NAME
 
-    h5netcdf/h5py read a NetCDF4 file by seeking around in it, so only the header, the index and the
-    chunks of our variables and window are fetched, not the whole file.
-    """
 
-    def __init__(self, http: httpx.Client, url: str):
-        self.http, self.url = http, url
-        head = http.head(url)
-        head.raise_for_status()
-        self.size = int(head.headers["content-length"])
-        self.pos, self.blocks, self.bytes_read = 0, {}, 0
-
-    def readable(self) -> bool:
-        return True
-
-    def seekable(self) -> bool:
-        return True
-
-    def tell(self) -> int:
-        return self.pos
-
-    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
-        base = {io.SEEK_SET: 0, io.SEEK_CUR: self.pos, io.SEEK_END: self.size}[whence]
-        self.pos = max(0, base + offset)
-        return self.pos
-
-    def _block(self, n: int) -> bytes:
-        if n not in self.blocks:
-            start, end = n * BLOCK_SIZE, min(self.size, (n + 1) * BLOCK_SIZE) - 1
-            data = get_with_retry(self.http, self.url, {"Range": f"bytes={start}-{end}"}).content
-            self.blocks[n] = data
-            self.bytes_read += len(data)
-        return self.blocks[n]
-
-    def readinto(self, buffer) -> int:
-        n = min(len(buffer), self.size - self.pos)
-        if n <= 0:
-            return 0
-        out, pos = bytearray(), self.pos
-        while len(out) < n:
-            block, offset = divmod(pos, BLOCK_SIZE)
-            chunk = self._block(block)[offset : offset + n - len(out)]
-            out += chunk
-            pos += len(chunk)
-        buffer[:n] = out
-        self.pos += n
-        return n
+def store_path(run: pd.Timestamp) -> Path:
+    return store_dir() / f"{run:%Y%m%d%H}.nc"
 
 
 def latest_run(http: httpx.Client, now=None) -> pd.Timestamp:
-    """Newest run whose last hourly file is in the bucket (runs every 6 h; look back 48 h)."""
-    base = pd.Timestamp(now or now_utc()).floor("6h")
-    for k in range(9):
-        run = base - pd.Timedelta(hours=6 * k)
+    """Newest 00z or 12z run whose last hourly file is in the bucket (look back 48 h)."""
+    base = pd.Timestamp(now or now_utc()).floor("12h")
+    for k in range(5):
+        run = base - pd.Timedelta(hours=12 * k)
         if http.head(BASE_URL + file_path(run, MAX_LEAD)).status_code == 200:
             return run
-    raise RuntimeError("no complete SMN WRF run found in the last 48 h")
+    raise RuntimeError("no complete 00z or 12z SMN WRF run found in the last 48 h")
+
+
+def crop_slices(lat2d: np.ndarray, lon2d: np.ndarray) -> tuple[slice, slice]:
+    """Index box (y, x) around every grid point inside CROP (the grid is not aligned with lat/lon)."""
+    lat_min, lat_max, lon_min, lon_max = CROP
+    inside = (lat2d >= lat_min) & (lat2d <= lat_max) & (lon2d >= lon_min) & (lon2d <= lon_max)
+    if not inside.any():
+        raise RuntimeError("no SMN WRF grid point inside the Argentina crop")
+    ys, xs = np.where(inside.any(axis=1))[0], np.where(inside.any(axis=0))[0]
+    return slice(int(ys[0]), int(ys[-1]) + 1), slice(int(xs[0]), int(xs[-1]) + 1)
+
+
+def download(http: httpx.Client, run: pd.Timestamp, lead: int, target: Path) -> int:
+    """Download one hourly file to target. Returns its size in bytes."""
+    r = get_with_retry(http, BASE_URL + file_path(run, lead))
+    target.write_bytes(r.content)
+    return len(r.content)
+
+
+def prepare(run: pd.Timestamp | None = None, now=None, max_lead: int = MAX_LEAD) -> Path:
+    """Download one run once and write the tiled Argentina store. Returns the store file.
+
+    Memory: one raw file is open at a time; the final file is assembled one variable at a time
+    (about 150 MB for 73 hours of the crop). A file that cannot be downloaded leaves its hour
+    missing (NaN, recorded in the attrs); the run is still written.
+    """
+    work = raw_dir() / NAME
+    with httpx.Client(timeout=300, follow_redirects=True) as http:
+        run = utc(run) if run is not None else latest_run(http, now)
+        work = work / f"{run:%Y%m%d%H}"
+        work.mkdir(parents=True, exist_ok=True)
+        leads, missing, downloaded = list(range(max_lead + 1)), [], 0
+        ys = xs = lat = lon = None
+        for lead in leads:
+            raw = work / f"{lead:03d}.nc"
+            try:
+                downloaded += download(http, run, lead, raw)
+            except (httpx.HTTPError, OSError) as exc:
+                log.error("SMN WRF %s lead %d missing: %s", run, lead, exc)
+                missing.append(lead)
+                continue
+            try:
+                with h5py.File(raw, "r") as f:
+                    if ys is None:  # lat/lon are the same in every file: read them once per run
+                        ys, xs = crop_slices(f["lat"][:], f["lon"][:])
+                        lat, lon = f["lat"][ys, xs], f["lon"][ys, xs]
+                    np.savez(work / f"{lead:03d}.npz", **{v: f[v][0, ys, xs] for v in VARIABLES})
+            finally:
+                raw.unlink()  # never keep the 30+ MB raw file
+            log.info("SMN WRF %s lead %d prepared", run, lead)
+    if ys is None:
+        shutil.rmtree(work)
+        raise RuntimeError(f"SMN WRF {run}: no hourly file could be downloaded")
+    target = write_store(work, run, leads, missing, ys, xs, lat, lon, downloaded)
+    shutil.rmtree(work)
+    store_mb = target.stat().st_size / 1e6
+    log.info("SMN WRF %s: %.1f MB downloaded, store %.1f MB", run, downloaded / 1e6, store_mb)
+    remove_old_runs()
+    return target
+
+
+def write_store(work, run, leads, missing, ys, xs, lat, lon, downloaded) -> Path:
+    """Assemble the per-hour crops into one tiled NetCDF, one variable at a time."""
+    target = store_path(run)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_suffix(".nc.partial")
+    ny, nx = lat.shape
+    tile = (len(leads), min(TILE, ny), min(TILE, nx))
+    with h5py.File(partial, "w") as out:
+        out.attrs.update(
+            {
+                "source": NAME,
+                "run": run.isoformat(),
+                "prepared_utc": pd.Timestamp(now_utc()).isoformat(),
+                "y0": ys.start,
+                "x0": xs.start,
+                "missing_leads": np.asarray(missing, dtype="int32"),
+                "bytes_downloaded": downloaded,
+                "attribution": ATTRIBUTION,
+            }
+        )
+        out["lead"] = np.asarray(leads, dtype="int32")
+        for name, values in (("lat", lat), ("lon", lon)):
+            out.create_dataset(name, data=values, chunks=tile[1:], compression="gzip", compression_opts=4)
+        for var in VARIABLES:
+            data = np.full((len(leads), ny, nx), np.nan, dtype="float32")
+            for k, lead in enumerate(leads):
+                part = work / f"{lead:03d}.npz"
+                if part.exists():
+                    with np.load(part) as z:
+                        data[k] = z[var]
+            out.create_dataset(var, data=data, chunks=tile, compression="gzip", compression_opts=4)
+            del data
+    os.replace(partial, target)  # a half-written run is never visible
+    return target
+
+
+def prepared_runs() -> list[Path]:
+    """Prepared run files, oldest first (names are YYYYMMDDHH)."""
+    return sorted(store_dir().glob("[0-9]" * 10 + ".nc"))
+
+
+def remove_old_runs() -> None:
+    for path in prepared_runs()[:-KEEP_RUNS]:
+        path.unlink()
+        log.info("SMN WRF: removed old prepared run %s", path.name)
+
+
+def newest_store(now=None) -> tuple[Path, pd.Timestamp]:
+    """The newest prepared run, or NotPrepared / Stale."""
+    runs = prepared_runs()
+    if not runs:
+        raise NotPrepared("not prepared: run `gotime-data prepare smn_wrf`")
+    path = runs[-1]
+    run = utc(pd.to_datetime(path.stem, format="%Y%m%d%H"))
+    age = utc(now or now_utc()) - run
+    if age > MAX_AGE:
+        hours = age.total_seconds() / 3600
+        raise Stale(f"stale: newest prepared run {run:%Y-%m-%d %H}z is {hours:.0f} h old")
+    return path, run
 
 
 def nearest_point(lat2d, lon2d, lat: float, lon: float) -> tuple[int, int, float]:
@@ -121,113 +217,44 @@ def nearest_point(lat2d, lon2d, lat: float, lon: float) -> tuple[int, int, float
     return int(i), int(j), float(dist[i, j])
 
 
-def window(ds: xr.Dataset, i: int, j: int) -> xr.Dataset:
-    """Our variables in a (2 WINDOW + 1)^2 window around (i, j), clipped at the grid edge."""
-    ys = slice(max(0, i - WINDOW), min(ds.sizes["y"], i + WINDOW + 1))
-    xs = slice(max(0, j - WINDOW), min(ds.sizes["x"], j + WINDOW + 1))
-    keep = [v for v in VARIABLES if v in ds] + ["lat", "lon"]
-    part = ds[keep].isel(y=ys, x=xs).load()
-    return part.squeeze("time", drop=True) if "time" in part.dims else part
-
-
-def open_remote(http: httpx.Client, run: pd.Timestamp, lead: int) -> tuple[xr.Dataset, RangeFile]:
-    f = RangeFile(http, BASE_URL + file_path(run, lead))
-    return xr.open_dataset(f, engine="h5netcdf", decode_times=False), f
-
-
-def fetch(now=None, max_lead: int = MAX_LEAD) -> Path:
-    """Read the newest run at every location inside the domain. Returns the raw batch folder."""
-    with httpx.Client(timeout=120, follow_redirects=True) as http:
-        run = latest_run(http, now)
-        out = batch_dir(NAME, f"{run:%Y%m%d%H}")
-        ds0, f0 = open_remote(http, run, 0)
-        with ds0:
-            lat2d, lon2d = ds0["lat"].values, ds0["lon"].values
-        points = {}
-        for loc_id, loc in locations().items():
-            i, j, dist = nearest_point(lat2d, lon2d, loc["lat"], loc["lon"])
-            if dist > MAX_CELL_DISTANCE_KM:
-                log.info("SMN WRF: %s is outside the domain (nearest point %.0f km)", loc_id, dist)
-                continue
-            points[loc_id] = (i, j, dist)
-        if not points:
-            raise OutsideDomain("no location is inside the SMN WRF domain")
-        bytes_read, missing, parts = f0.bytes_read, [], {loc_id: [] for loc_id in points}
-        for lead in range(max_lead + 1):
-            try:
-                ds, f = open_remote(http, run, lead)
-            except (httpx.HTTPError, OSError) as exc:
-                log.error("SMN WRF %s lead %d missing: %s", run, lead, exc)
-                missing.append(lead)
-                continue
-            with ds:
-                for loc_id, (i, j, _) in points.items():
-                    parts[loc_id].append(window(ds, i, j).expand_dims(lead=[lead]))
-            bytes_read += f.bytes_read
-        for loc_id, (i, j, dist) in points.items():
-            if parts[loc_id]:
-                merged = xr.concat(parts[loc_id], dim="lead")
-                merged.attrs |= {"centre_y": i, "centre_x": j, "distance_km": round(dist, 2)}
-                merged.attrs |= {"window_y0": max(0, i - WINDOW), "window_x0": max(0, j - WINDOW)}
-                merged.to_netcdf(out / f"{loc_id}.nc", engine="h5netcdf")
-    log.info("SMN WRF %s: %.1f MB read for %d location(s)", run, bytes_read / 1e6, len(points))
-    write_manifest(
-        out,
-        {
-            "source": NAME,
-            "issue_time_utc": run,
-            "publish_time_utc": None,
-            "fetched_time_utc": now_utc(),
-            "leads": list(range(max_lead + 1)),
-            "missing_steps": missing,
-            "bytes_read": bytes_read,
-            "locations": sorted(points),
-        },
-    )
-    return out
-
-
-def centre(ds: xr.Dataset) -> tuple[int, int]:
-    """Position of the centre point inside the stored window."""
-    return ds.attrs["centre_y"] - ds.attrs["window_y0"], ds.attrs["centre_x"] - ds.attrs["window_x0"]
-
-
-def centre_series(ds: xr.Dataset, var: str, run: pd.Timestamp, leads) -> pd.Series:
-    """Values at the centre point, indexed by the file's valid time (run + lead hours)."""
-    cy, cx = centre(ds)
-    values = ds[var].isel(y=cy, x=cx).reindex(lead=leads)
+def read_point(loc_id: str, loc: dict, now=None) -> Batch:
+    """Canonical rows at the grid point nearest to the location, from the newest prepared run."""
+    path, run = newest_store(now)
+    with h5py.File(path, "r") as f:
+        i, j, dist = nearest_point(f["lat"][:], f["lon"][:], loc["lat"], loc["lon"])
+        if dist > MAX_CELL_DISTANCE_KM:
+            raise OutsideDomain(f"outside the domain (nearest SMN WRF point {dist:.0f} km away)")
+        leads = f["lead"][:]
+        values = {v: f[v][:, i, j].astype("float64") for v in VARIABLES}
+        plat, plon = float(f["lat"][i, j]), float(f["lon"][i, j])
+        missing = [int(x) for x in f.attrs["missing_leads"]]
     index = pd.DatetimeIndex([run + pd.Timedelta(hours=int(h)) for h in leads])
-    return pd.Series(np.asarray(values.values, dtype="float64"), index=index)
-
-
-def to_points(raw: Path) -> Batch:
-    """Canonical rows, the chosen point per location, and cycle records."""
-    manifest = read_manifest(raw)
-    run = utc(manifest["issue_time_utc"])
-    leads = manifest.get("leads", list(range(MAX_LEAD + 1)))
-    frames, sites = [], []
-    for loc_id, loc in locations().items():
-        path = raw / f"{loc_id}.nc"
-        if not path.exists():
-            continue
-        with xr.open_dataset(path, engine="h5netcdf") as ds:
-            site_id = f"grid:{NAME}:{loc_id}"
-            cy, cx = centre(ds)
-            plat, plon = float(ds["lat"][cy, cx]), float(ds["lon"][cy, cx])
-            note = f"nearest grid point to {loc['lat']}, {loc['lon']} ({ds.attrs['distance_km']} km)"
-            sites.append([site_id, note, plat, plon, "grid", NAME])
-            instant = {"T2": "t2m_c", "HR2": "rh2m_pct", "magViento10": "wind10m_ms"}
-            for var, name in instant.items():
-                values = centre_series(ds, var, run, leads)
-                frames.append(rows(loc_id, name, values, "ok", NAME, "forecast", run, site_id))
-            hour = pd.Timedelta(hours=1)
-            pp = centre_series(ds, "PP", run, leads).iloc[1:]  # lead 0 has no hour behind it
-            pp.index = pp.index - hour
-            frames.append(rows(loc_id, "precip_mm", pp, "ok", NAME, "forecast", run, site_id))
-            sw = convert.deaccumulate(centre_series(ds, "ACSWDNB", run, leads)).iloc[1:]
-            sw.index = sw.index - hour
-            frames.append(
-                rows(loc_id, "ssrd_wm2", sw, "ok", NAME, "forecast", run, site_id, "hourly mean of ACSWDNB")
-            )
-    hourly = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    series = {v: pd.Series(values[v], index=index) for v in VARIABLES}
+    site_id = f"grid:{NAME}:{loc_id}"
+    note = f"nearest grid point to {loc['lat']}, {loc['lon']} ({dist:.2f} km)"
+    sites = [[site_id, note, plat, plon, "grid", NAME]]
+    hourly = pd.concat(point_frames(loc_id, series, run, site_id), ignore_index=True)
+    manifest = {"publish_time_utc": None, "fetched_time_utc": None, "missing_steps": missing}
     return Batch(hourly, pd.DataFrame(sites, columns=SITE_COLUMNS), cycle_rows(hourly, manifest))
+
+
+def point_frames(loc_id: str, series: dict[str, pd.Series], run, site_id: str) -> list[pd.DataFrame]:
+    """Canonical rows from the raw SMN series at one point (index = file valid time)."""
+    frames = [
+        rows(loc_id, "t2m_c", series["T2"], "ok", NAME, "forecast", run, site_id),
+        rows(loc_id, "wind10m_ms", series["magViento10"], "ok", NAME, "forecast", run, site_id),
+    ]
+    hr = series["HR2"]
+    capped = np.where(hr > 100, "capped at 100 % (SMN value above 100 %)", None)
+    rh = rows(loc_id, "rh2m_pct", hr.clip(upper=100), "ok", NAME, "forecast", run, site_id)
+    rh["method"] = capped
+    frames.append(rh)
+    hour = pd.Timedelta(hours=1)
+    pp = series["PP"].iloc[1:]  # lead 0 has no hour behind it
+    pp.index = pp.index - hour
+    frames.append(rows(loc_id, "precip_mm", pp, "ok", NAME, "forecast", run, site_id))
+    sw = convert.deaccumulate(series["ACSWDNB"]).iloc[1:]
+    sw.index = sw.index - hour
+    method = "hourly mean of ACSWDNB"
+    frames.append(rows(loc_id, "ssrd_wm2", sw, "ok", NAME, "forecast", run, site_id, method))
+    return frames

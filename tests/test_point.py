@@ -42,9 +42,9 @@ def test_only_location_is_temporary():
 @pytest.fixture
 def stubs(monkeypatch):
     def smn_fails(*a, **k):
-        raise smn_wrf.OutsideDomain("no location is inside the SMN WRF domain")
+        raise smn_wrf.NotPrepared("not prepared: run `gotime-data prepare smn_wrf`")
 
-    monkeypatch.setattr(smn_wrf, "fetch", smn_fails)
+    monkeypatch.setattr(smn_wrf, "read_point", smn_fails)
     monkeypatch.setattr(ecmwf, "fetch", lambda *a, **k: "raw")
     monkeypatch.setattr(ecmwf, "to_points", lambda raw: batch("ecmwf_ifs", {"t2m_c": 21.0, "rh2m_pct": 55.0}))
     monkeypatch.setattr(cams_global, "fetch", lambda *a, **k: "raw")
@@ -54,7 +54,7 @@ def stubs(monkeypatch):
 
 def test_ecmwf_takes_over_when_smn_fails(stubs):
     result = point.lookup(-34.6, -58.38, hours=24, openaq=False, local_climate=False, now=NOW)
-    assert result.sources["smn_wrf"].startswith("failed: OutsideDomain")
+    assert result.sources["smn_wrf"].startswith("not prepared")
     assert result.sources["ecmwf_ifs"] == "ok" and result.sources["cams_global"] == "ok"
     assert "validation" not in result.sources
     table = result.table()
@@ -66,3 +66,11 @@ def test_daily_air_uses_who_averaging_periods(stubs):
     result = point.lookup(-34.6, -58.38, hours=24, openaq=False, local_climate=False, now=NOW)
     assert {"pm25_ugm3_max_mean24h", "o3_ugm3_max8h"} <= set(result.daily.columns)
     assert result.daily["pm25_ugm3_max_mean24h"].dropna().eq(12.0).all()
+
+
+def test_smn_answers_and_ecmwf_is_skipped(stubs, monkeypatch):
+    weather = {"t2m_c": 25.0, "rh2m_pct": 50.0, "wind10m_ms": 3.0}
+    monkeypatch.setattr(smn_wrf, "read_point", lambda *a, **k: batch("smn_wrf", weather))
+    result = point.lookup(-34.6, -58.38, hours=24, openaq=False, local_climate=False, now=NOW)
+    assert result.sources["smn_wrf"] == "ok" and result.sources["ecmwf_ifs"].startswith("skipped")
+    assert result.table()["t2m_c"].eq(25.0).all()

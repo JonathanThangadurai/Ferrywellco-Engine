@@ -1,5 +1,6 @@
-"""SMN WRF connector on SYNTHETIC files served by a fake HTTP server (range requests, no network)."""
+"""SMN WRF prepare + point read on SYNTHETIC files served by a fake HTTP server (no network, no real data)."""
 
+import h5py
 import httpx
 import numpy as np
 import pandas as pd
@@ -11,13 +12,14 @@ from gotime_data.point import ad_hoc_location
 from gotime_data.schema import validate
 from gotime_data.sources import smn_wrf
 
-RUN = pd.Timestamp("2026-12-05T06:00", tz="UTC")
+RUN = pd.Timestamp("2026-12-05T12:00", tz="UTC")
 LEADS = 3
 POINT = (-34.60, -58.39)  # Buenos Aires (grid point -34.60, -58.40)
+BA = ad_hoc_location(*POINT, "America/Argentina/Buenos_Aires")
 
 
 def fake_file(lead: int) -> bytes:
-    """A small file shaped like an SMN hourly file: time x y x x, 2-D lat/lon, our variables."""
+    """A small file shaped like an SMN hourly file: time x y x x, 2-D lat/lon, one chunk per field."""
     y, x = np.arange(20), np.arange(15)
     lat = -35.0 + 0.04 * y[:, None] + 0.0 * x[None, :]
     lon = -58.8 + 0.0 * y[:, None] + 0.04 * x[None, :]
@@ -29,6 +31,7 @@ def fake_file(lead: int) -> bytes:
             "magViento10": (("time", "y", "x"), field * 4),
             "PP": (("time", "y", "x"), field * (0 if lead == 0 else 0.5)),
             "ACSWDNB": (("time", "y", "x"), field * 3600 * 100 * lead),  # 100 W/m2 every hour
+            "PSFC": (("time", "y", "x"), field * 1000),  # not one of ours: must not be stored
         },
         coords={
             "time": ("time", [float(lead)]),
@@ -37,49 +40,74 @@ def fake_file(lead: int) -> bytes:
         },
     )
     ds["T2"][0, 10, 10] = 30 + lead  # the point nearest to Buenos Aires gets its own value
+    ds["HR2"][0, 10, 10] = 104 if lead == 2 else 60  # SMN sometimes gives RH above 100 %
     return bytes(ds.to_netcdf(engine="h5netcdf"))
 
 
 @pytest.fixture
 def bucket(monkeypatch):
-    """Serve the fake files with HEAD and Range support; count requests."""
-    files = {smn_wrf.file_path(RUN, lead): fake_file(lead) for lead in range(LEADS + 1)}
-    files[smn_wrf.file_path(RUN, smn_wrf.MAX_LEAD)] = fake_file(LEADS)  # the run counts as complete
+    """Serve fake files for RUN (and other runs added by tests); record the requests."""
+    files = {}
+
+    def add_run(run, leads=range(LEADS + 1), skip=()):
+        for lead in leads:
+            if lead not in skip:
+                files[smn_wrf.file_path(run, lead)] = fake_file(lead)
+        files[smn_wrf.file_path(run, smn_wrf.MAX_LEAD)] = fake_file(LEADS)  # the run counts as complete
+
     seen = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        path = request.url.path
-        seen.append((request.method, path, request.headers.get("range")))
-        if path not in files:
+        seen.append((request.method, request.url.path, request.headers.get("range")))
+        data = files.get(request.url.path)
+        if data is None:
             return httpx.Response(404)
-        data = files[path]
-        if request.method == "HEAD":
-            return httpx.Response(200, headers={"content-length": str(len(data))})
-        start, end = map(int, request.headers["range"].removeprefix("bytes=").split("-"))
-        return httpx.Response(206, content=data[start : end + 1])
+        headers = {"content-length": str(len(data))}
+        return httpx.Response(200, headers=headers, content=b"" if request.method == "HEAD" else data)
 
     real = httpx.Client
     monkeypatch.setattr(smn_wrf.httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(handler)))
-    return seen
+    add_run(RUN)
+    return add_run, seen
 
 
-def run_fetch(lat, lon):
-    with only_location("point", ad_hoc_location(lat, lon, "America/Argentina/Buenos_Aires")):
-        raw = smn_wrf.fetch(now=RUN + pd.Timedelta(hours=7), max_lead=LEADS)
-        return smn_wrf.to_points(raw), raw
+def prepare(run=RUN):
+    return smn_wrf.prepare(run, max_lead=LEADS)
 
 
-def test_reads_only_by_range_and_finds_the_run(storage, bucket):
-    batch, raw = run_fetch(*POINT)
-    gets = [s for s in bucket if s[0] == "GET"]
-    assert gets and all(r and r.startswith("bytes=") for _, _, r in gets)
-    assert f"{RUN:%Y%m%d%H}" == raw.name
+def test_prepare_writes_a_tiled_store_and_deletes_the_raw_files(storage, bucket):
+    path = prepare()
+    assert path == smn_wrf.store_path(RUN) and path.exists()
+    with h5py.File(path) as f:
+        assert set(smn_wrf.VARIABLES) <= set(f) and "PSFC" not in f
+        assert f["T2"].shape == (LEADS + 1, 20, 15) and f["T2"].chunks == (LEADS + 1, 20, 15)
+        assert f["lead"][:].tolist() == list(range(LEADS + 1))
+        assert f.attrs["bytes_downloaded"] > 0
+    assert not (storage / "raw" / "smn_wrf").exists() or not any((storage / "raw" / "smn_wrf").rglob("*"))
+    assert not list(path.parent.glob("*.partial"))
+    _, seen = bucket
+    assert all(r is None for _, _, r in seen)  # whole files, no range reads
+
+
+def test_newest_complete_run_is_00z_or_12z(storage, bucket):
+    add_run, _ = bucket
+    add_run(RUN + pd.Timedelta(hours=6))  # an 18z run exists but is not used
+    with httpx.Client() as http:
+        assert smn_wrf.latest_run(http, RUN + pd.Timedelta(hours=10)) == RUN
+
+
+def test_crop_keeps_only_the_index_box_around_argentina():
+    lat = np.array([[-60.0, -60.0, -60.0], [-34.0, -34.0, -34.0], [-30.0, -30.0, -30.0]])
+    lon = np.array([[-80.0, -60.0, -50.0], [-80.0, -60.0, -50.0], [-80.0, -60.0, -50.0]])
+    ys, xs = smn_wrf.crop_slices(lat, lon)
+    assert (ys, xs) == (slice(1, 3), slice(1, 2))
 
 
 def test_rows_at_the_nearest_point(storage, bucket):
-    batch, _ = run_fetch(*POINT)
+    prepare()
+    batch = smn_wrf.read_point("point", BA, now=RUN + pd.Timedelta(hours=1))
     df = batch.hourly
-    with only_location("point", ad_hoc_location(*POINT, "America/Argentina/Buenos_Aires")):
+    with only_location("point", BA):
         assert validate(df) == []
     t = df[df["variable"] == "t2m_c"].set_index("valid_time_utc")["value"]
     assert t[RUN] == 30 and t[RUN + pd.Timedelta(hours=3)] == 33
@@ -87,15 +115,49 @@ def test_rows_at_the_nearest_point(storage, bucket):
     assert site["lat"] == pytest.approx(-34.6, abs=0.001) and site["lon"] == pytest.approx(-58.4, abs=0.001)
 
 
+def test_relative_humidity_above_100_is_capped_and_marked(storage, bucket):
+    prepare()
+    df = smn_wrf.read_point("point", BA, now=RUN).hourly
+    rh = df[df["variable"] == "rh2m_pct"].set_index("valid_time_utc")
+    capped = rh.loc[RUN + pd.Timedelta(hours=2)]
+    assert capped["value"] == 100 and "capped" in capped["method"]
+    assert rh["method"].isna().sum() == LEADS  # the other hours are untouched
+
+
 def test_hour_sums_start_at_the_hour_before_the_file(storage, bucket):
-    df, _ = run_fetch(*POINT)
-    df = df.hourly
+    prepare()
+    df = smn_wrf.read_point("point", BA, now=RUN).hourly
     pp = df[df["variable"] == "precip_mm"].set_index("valid_time_utc")["value"]
     assert pp.index.min() == RUN and len(pp) == LEADS  # file 1 holds RUN..RUN+1 h, stored at RUN
     sw = df[df["variable"] == "ssrd_wm2"].set_index("valid_time_utc")["value"]
     assert sw.tolist() == pytest.approx([100.0] * LEADS)
 
 
-def test_outside_the_domain_is_refused(storage, bucket):
+def test_a_missing_hour_stays_missing(storage, bucket):
+    add_run, _ = bucket
+    run = RUN + pd.Timedelta(hours=12)
+    add_run(run, skip=(1,))
+    prepare(run)
+    df = smn_wrf.read_point("point", BA, now=run).hourly
+    t = df[df["variable"] == "t2m_c"].set_index("valid_time_utc")
+    one = t.loc[run + pd.Timedelta(hours=1)]
+    assert pd.isna(one["value"]) and one["status"] == "missing"
+
+
+def test_not_prepared_stale_and_outside_the_domain(storage, bucket):
+    with pytest.raises(smn_wrf.NotPrepared):
+        smn_wrf.read_point("point", BA, now=RUN)
+    prepare()
+    with pytest.raises(smn_wrf.Stale):
+        smn_wrf.read_point("point", BA, now=RUN + pd.Timedelta(hours=25))
     with pytest.raises(smn_wrf.OutsideDomain):
-        run_fetch(52.37, 4.90)  # Amsterdam
+        smn_wrf.read_point("point", ad_hoc_location(52.37, 4.90, "UTC"), now=RUN)  # Amsterdam
+
+
+def test_keeps_the_newest_run_plus_one_spare(storage, bucket):
+    add_run, _ = bucket
+    runs = [RUN + pd.Timedelta(hours=12 * k) for k in range(3)]
+    for run in runs:
+        add_run(run)
+        prepare(run)
+    assert [p.stem for p in smn_wrf.prepared_runs()] == [f"{r:%Y%m%d%H}" for r in runs[1:]]

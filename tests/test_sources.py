@@ -109,5 +109,7 @@ def test_cams_global_stores_land_cell_default_and_coastal_alternative(raw_batch,
     sites = batch.sites.set_index("site_id")
     assert tuple(sites.loc["grid:cams_global:chennai", ["lat", "lon"]]) == (13.2, 80.0)  # land, default
     assert tuple(sites.loc["grid:cams_global:chennai:coastal", ["lat", "lon"]]) == (13.2, 80.4)
+    assert "(32.1 km, land" in sites.loc["grid:cams_global:chennai", "name"]  # distance point -> cell
+    assert "(19.4 km" in sites.loc["grid:cams_global:chennai:coastal", "name"]
     assert batch.hourly.groupby("site_id").size().nunique() == 1  # same rows for both cells
     assert validate(batch.hourly) == []

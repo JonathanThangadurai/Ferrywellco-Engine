@@ -223,9 +223,10 @@ humidity, wind and pollution). The chosen cell and the method are written to the
 
 ## 11. Argentina: point lookup (`gotime-data point LAT LON`)
 
-Built 5 Dec 2026 as an on-demand lookup: give a GPS position, get the hourly metrics. Nothing is stored and
-nothing is scheduled yet. Facts marked [docs] come from the providers' documentation and are **not yet
-verified live** (the build environment could not reach the data hosts); the first live run checks them.
+Built 5 Dec 2026 as an on-demand lookup: give a GPS position, get the hourly metrics. Only SMN WRF is
+prepared beforehand (`gotime-data prepare smn_wrf`, manual for now; a scheduler job follows when there is a
+server); the other sources are fetched per lookup into a temporary folder and nothing else is stored.
+Verified live on 5 Dec 2026 ([live, 5 Dec 2026] below).
 
 | Need | Source | Grid / reach | Role |
 |---|---|---|---|
@@ -238,30 +239,87 @@ verified live** (the build environment could not reach the data hosts); the firs
 Not available for Argentina: pollen (CAMS pollen is Europe only; the score must say "not assessed", never 0).
 CAMS global is coarse: one cell covers most of greater Buenos Aires, so air values describe the area, not the street.
 
-### SMN WRF [docs]
+### SMN WRF [live, 5 Dec 2026]
 
-- **What**: deterministic WRF 4.0 run by the Servicio Meteorologico Nacional (Argentina), initialised from GFS.
-  Domain: Argentina, Chile, Uruguay, Paraguay and parts of Bolivia and Brazil. Lambert conformal, centre -35, -65,
-  1249 x 999 points (~4 km), 2-D `lat`/`lon` arrays.
+- **What**: deterministic WRF 4.0 run by the Servicio Meteorologico Nacional (Argentina), initialised from GFS
+  (file attribute `initial_condition: GFS-DET`). Domain: Argentina, Chile, Uruguay, Paraguay and parts of Bolivia
+  and Brazil (lat -56.9..-11.6, lon -94.3..-35.7). Lambert conformal, centre -35, -65, 4 km, 1249 (y) x 999 (x)
+  points, 2-D `lat`/`lon` arrays (y increases northwards).
 - **Access**: public S3 bucket `smn-ar-wrf` (us-west-2), no key. Path
-  `DATA/WRF/DET/{YYYY}/{MM}/{DD}/{HH}/WRFDETAR_01H_{YYYYMMDD}_{HH}_{FFF}.nc`, runs 00/06/12/18 UTC, `FFF` = 000-072
-  (hourly files; 10-minute rain and daily Tmin/Tmax files exist too, not used). Times are UTC.
-- **Variables used**: `T2` (deg C), `HR2` (%), `magViento10` (m/s), `PP` (mm in the hour ending at the file time),
-  `ACSWDNB` (J/m2 accumulated since the run start). `T2` and `magViento10` are **debiased by SMN against surface
-  stations**; when that step fails SMN publishes raw model values instead.
-- **How we read it**: the nearest grid point (max 5 km away, else "outside the domain"), then only a 3 x 3 window
-  per hourly file by HTTP range requests (`RangeFile`, 1 MiB blocks). Bytes read per run are logged and kept in
-  the manifest: check them on the first live run, because they depend on SMN's internal chunking.
+  `DATA/WRF/DET/{YYYY}/{MM}/{DD}/{HH}/WRFDETAR_01H_{YYYYMMDD}_{HH}_{FFF}.nc`, runs 00/06/12/18 UTC (we use 00
+  and 12), `FFF` = 000-072. One hourly file is 31-36 MB. The 12z run of 5 Dec was complete before 16:50 UTC.
+- **Variables used** (dims `time, y, x`, one time per file, `time` = hours since the run, UTC):
+  `T2` degree_Celsius ("Calibrated 2-m Temperature", RAFK method), `HR2` percent, `magViento10` m/s ("Calibrated
+  Wind Speed", RAFK), `PP` millimeter, `ACSWDNB` J m-2 accumulated since the run start (0 at lead 0).
+- **PP is per hour**: its `long_name` says "Accumulated Total Precipitation", but the values are the sum over
+  the hour ending at the file time (PP drops from lead 11 to lead 12 in 11 % of the grid cells; an accumulated
+  field never drops).
+- **HR2 above 100 %**: 1.4-1.9 % of the grid points have HR2 > 100 (up to 136 %). We keep the raw value in the
+  store and cap it at 100 on read; the row's `method` says "capped at 100 %".
+- **Chunking (why we prepare)**: every variable is stored as ONE gzip chunk of the whole grid,
+  `chunks = (1, 1249, 999)`. Reading one point needs the whole compressed field (T2 2.4 MB, HR2 3.0, wind 3.4,
+  ACSWDNB 3.2, PP up to 5.0 MB uncompressed). The first design read a 3 x 3 window per hourly file by HTTP
+  range requests: one 72 h lookup read **1842 MB** in about 1800 requests (dropped).
+- **Prepared store** (`gotime-data prepare smn_wrf [--run YYYYMMDDHH]`): downloads the newest complete 00z or
+  12z run once, one file at a time, crops our five variables to mainland Argentina (lat -55.1..-21.7,
+  lon -73.6..-53.6, as an index box from the 2-D lat/lon: 955 x 529 points, read once per run) and deletes each
+  raw file right after. It writes `<root>/prepared/smn_wrf/YYYYMMDDHH.nc` (HDF5/NetCDF4) with tiles of
+  64 x 64 points x all 73 hours, gzip 4. The newest run plus one spare are kept. Raw values are stored.
+- **Measured, 12z run of 5 Dec 2026, on a laptop**: prepare **219 s**, **2677 MB downloaded**, store
+  **474 MB** on disk (about 950 MB for two runs), peak memory 689 MB. Lookup from the store: **0.1 s**.
+- **Point read**: nearest grid point to the GPS position (max 5 km, else "outside the domain"). No prepared
+  run -> "not prepared"; newest run older than 24 h (from the run time) -> "stale". In all three cases ECMWF
+  takes over. There is no per-lookup download.
 - **Time stamps**: instant values at the file time; `PP` and `ACSWDNB` (as a mean W/m2) at the start of their hour.
 - **Licence**: Creative Commons Attribution 2.5 Argentina. Attribution: "Servicio Meteorologico Nacional (SMN-Arg),
   WRF deterministic forecast".
 
-### ERA5 time series [docs]
+### CAMS global at a point [live, 5 Dec 2026]
+
+- The point request uses a box of 1.2 deg (0.6 each way) and the plain nearest 0.4 deg cell, because there is no
+  land-sea mask for an ad hoc point (the ECMWF mask exists only after an ECMWF fetch). The site name gives the
+  distance from the point to the cell centre.
+- **Tie case**: cell centres are multiples of 0.4 deg. A point halfway between two centres (e.g. lat -34.6 lies
+  between -34.4 and -34.8) gets whichever is a hair closer, so a few hundred metres decide which cell is used.
+  Buenos Aires (-34.6037) gets -34.8, -58.4 (21.9 km south); -34.4, -58.4 would have been 22.6 km.
+- Buenos Aires: cell -34.8, -58.4 covers -35.0..-34.6, -58.6..-58.2, the southern part of the metro area,
+  mostly land. The neighbouring cell to the north (-34.4) includes part of the Rio de la Plata.
+- Open: to choose a land cell without running ECMWF, request CAMS's own `land_sea_mask` once for the Argentina
+  box and keep it in `static/` (it gave the same choice as the ECMWF share for Chennai, section 2). Not built.
+- Cordoba: -31.6, -64.0 (26.8 km). Mendoza: -32.8, -68.8 (10.8 km).
+
+### OpenAQ around the points [live, 5 Dec 2026] (INTERNAL ONLY)
+
+- Buenos Aires, 25 km: 10 locations listed, **1 active**: a low-cost sensor in Palermo (4.4 km from the point),
+  PM2.5 only, data in 98 % of the hours of the last 2 days. The city's three reference monitors (CO, NO2, PM10)
+  last reported on 22 Oct 2026; an ACUMAR station (NO2, O3, PM) last reported in June 2024. **No active NO2 or O3.**
+- Cordoba: 1 active station (municipal environmental observatory). Mendoza: none ("no rows").
+- So OpenAQ can check the PM2.5 forecast in Buenos Aires, not NO2/O3.
+
+### ERA5 time series [live, 5 Dec 2026]
 
 - One CDS request per point: hourly `2m_temperature` for the last 20 complete years (`location` = latitude/longitude,
-  `date` = `YYYY-01-01/YYYY-12-31`). Uses the existing CDS key; the dataset licence may need accepting once.
+  `date` = `YYYY-01-01/YYYY-12-31`). No new licence had to be accepted. About 1 min, 2.1 MB.
+- **Format**: a zip (even with `data_format: netcdf`) with one NetCDF file; dimension `valid_time` (175320 hours),
+  variable `t2m` in K, scalar `latitude`/`longitude` of the 0.25 deg cell (Buenos Aires: -34.5, -58.5).
 - We report the 75th, 90th and 99th percentiles of the daily mean temperature (local days) in the local warm season:
   May-Sep in the north, **Nov-Mar in the south**. Licence CC BY 4.0 (Copernicus Climate Change Service).
+- Results (2006-2025, daily mean T): Buenos Aires Nov-Mar p75 24.9, p90 26.5, p99 29.3 C (3024 days);
+  Cordoba 24.1 / 25.9 / 28.8; Mendoza 26.6 / 28.6 / 31.3; Amsterdam May-Sep 18.3 / 20.3 / 24.5.
+
+### Live lookups, 5 Dec 2026 (12z SMN run prepared)
+
+| Point | SMN WRF point | CAMS cell | OpenAQ | wall time |
+|---|---|---|---|---|
+| Buenos Aires -34.6037, -58.3816 | 1.2 km | -34.8, -58.4 (21.9 km) | 1 station | 95 s |
+| Cordoba -31.4201, -64.1888 | 2.2 km | -31.6, -64.0 (26.8 km) | 1 station | 1029 s |
+| Mendoza -32.8895, -68.8458 | 0.8 km | -32.8, -68.8 (10.8 km) | none | 186 s |
+| Amsterdam 52.37, 4.90 | outside the domain -> ECMWF | 52.4, 4.8 (7.6 km, land 0.85) | 24 stations | 276 s |
+
+The wall time is almost all ADS/CDS (CAMS global needs two requests, ERA5 one); it depends on their queues. The
+SMN part is 0.1 s. Buenos Aires values for 5-8 Dec: 28-31 C in the afternoon, 19-23 C at night, solar radiation
+0 at night and up to ~1080 W/m2 around local noon, dry (0.03 mm in 72 h), a front on 7 Dec in the evening
+(wind 9.6 m/s, 31 -> 21 C).
 
 ### Time zone
 

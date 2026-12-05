@@ -26,11 +26,12 @@ Not deployed to the server yet (`docs/operations.md`). The health engine plugs i
 ```
 uv sync
 uv run gotime-data check                  # one small request per source: OK / FAILED and why (no keys printed)
-uv run gotime-data fetch ecmwf            # sources: ecmwf smn_wrf cams_eu cams_global eea knmi era5 openaq
+uv run gotime-data fetch ecmwf            # sources: ecmwf cams_eu cams_global eea knmi era5 openaq
 uv run gotime-data ingest ecmwf           # every raw batch not ingested yet
 uv run gotime-data read amsterdam --hours 48 --variables t2m_c pm25_ugm3
 uv run gotime-data clean
-uv run gotime-data point -34.6037 -58.3816  # one GPS position on demand (Argentina sources), nothing stored
+uv run gotime-data prepare smn_wrf         # newest 00z/12z SMN WRF run once -> tiled Argentina store (~4 min)
+uv run gotime-data point -34.6037 -58.3816  # one GPS position on demand (Argentina sources; SMN from the store)
 uv run pytest                             # no network; small saved fixtures in tests/fixtures/
 uv run ruff check .
 ```
