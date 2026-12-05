@@ -62,8 +62,12 @@ Target server: Hetzner VPS, 4 GB RAM, 40 GB disk.
 - Argentina point lookup (`gotime_data/point.py`, `gotime-data point LAT LON`): SMN WRF 4 km (main weather, no key)
   read from a store made by `gotime-data prepare smn_wrf` (00z/12z, Argentina crop, 64x64 tiles, newest + 1 spare;
   not prepared / stale > 24 h / outside -> ECMWF fallback). Never range reads: SMN stores each field as one chunk
-  (1.8 GB per lookup). ECMWF fallback, CAMS global air, OpenAQ (internal), ERA5 time-series percentiles (warm
-  season Nov-Mar in the south). SMN PP is per hour despite its long_name; HR2 can exceed 100 % (capped on read).
+  (1.8 GB per lookup). CAMS global air from `gotime-data prepare cams_global` (Argentina box, newest + 1 spare,
+  stale > 36 h; else a live request), land cell from CAMS's own lsm (static/, fetched once). ERA5 time-series
+  percentiles (warm season Nov-Mar in the south) cached per 0.25 deg cell in static/era5_climate/. OpenAQ (internal)
+  is live and takes ~3 s of a ~4 s warm lookup (1.7 s without). SMN PP is per hour despite its long_name; HR2 can
+  exceed 100 % (capped on read). ADS sends CAMS model-level fields (NO2/O3) with longitudes 0..360 and surface
+  fields with -180..180: normalise (grid.lon_180) before selecting cells west of Greenwich.
   Live facts: docs/data-sources.md section 11. No pollen for Argentina (not assessed).
 
 ## Stage status
@@ -81,6 +85,7 @@ Target server: Hetzner VPS, 4 GB RAM, 40 GB disk.
   checks), CI + nightly/weekly source checks, golden/property/e2e tests, docs. Merged (PR #1).
 - GitHub Actions secrets: KNMI_API_KEY, KNMI_EDR_API_KEY, COPERNICUS_KEY, OPENAQ_API_KEY; variables: ADS_URL, CDS_URL.
   Heartbeats: HC_PING_INGEST/PRECOMPUTE/MONITOR (env; never log or commit).
-- [ ] Argentina point lookup: branch `argentina-point-lookup`, verified live 5 Dec 2026 (SMN prepared store,
-  CAMS global, OpenAQ, ERA5; Buenos Aires, Cordoba, Mendoza, Amsterdam fallback). PR open, awaiting review.
-  Scheduler job for `prepare smn_wrf` comes when there is a server.
+- [x] Argentina point lookup: SMN prepared store, CAMS global, OpenAQ, ERA5; verified live 5 Dec 2026. Merged (PR #13).
+- [ ] Argentina fast lookup: branch `argentina-fast-lookup` (CAMS global prepared store with CAMS lsm, ERA5 climate
+  cache, CAMS longitude fix). PR open, awaiting review. Scheduler jobs for `prepare smn_wrf|cams_global` come when
+  there is a server.

@@ -7,16 +7,23 @@ PM comes in kg/m3 (x 1e9 -> ug/m3); NO2/O3 in kg/kg, converted with the air dens
 Point: nearest land cell. CAMS global has no land-sea mask in our files, so the land share of each
 0.4 deg cell is the mean of the ECMWF 0.1 deg land-sea mask inside it (saved by the ECMWF fetch).
 The plain nearest (coastal) cell is stored too, as an alternative site (see cells_to_store).
+
+Prepared store for point lookups in Argentina (`gotime-data prepare cams_global`): prepare() fetches the
+newest run once for the mainland Argentina box and CAMS's own land-sea mask (once; it is static), and
+read_point() takes the nearest land cell (CAMS lsm >= 0.5) from it. Not prepared, stale (> MAX_AGE) or
+outside the box raises, and the point lookup falls back to a live request (fetch for the point).
 """
 
 import logging
+import os
+import shutil
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import xarray as xr
 
-from .. import convert, grid
+from .. import convert, grid, prepared
 from ..config import locations, raw_dir
 from ..schema import ALTERNATIVE_SITE_SUFFIX, SITE_COLUMNS, Batch
 from ._common import (
@@ -90,8 +97,16 @@ def lsm_file(loc_id: str) -> Path:
     return raw_dir().parent / "static" / f"ecmwf_lsm_{loc_id}.nc"
 
 
-def choose_cell(lats, lons, loc: dict, lsm: xr.DataArray | None) -> grid.Cell:
-    """Nearest land cell using the ECMWF land share per CAMS cell; plain nearest cell without a mask."""
+def choose_cell(lats, lons, loc: dict, lsm: xr.DataArray | None, cams_lsm=None) -> grid.Cell:
+    """Nearest land cell; plain nearest cell without a mask.
+
+    cams_lsm: CAMS's own land-sea mask on the same 0.4 deg grid (prepared store, Argentina). Otherwise the
+    land share per cell comes from the ECMWF 0.1 deg lsm (Chennai).
+    """
+    if cams_lsm is not None:
+        cell = grid.nearest_land_cell(lats, lons, cams_lsm, loc["lat"], loc["lon"])
+        cell.method += ", CAMS global land-sea mask"
+        return cell
     if lsm is None:
         cell = grid.nearest_cell(lats, lons, loc["lat"], loc["lon"])
         cell.method = "nearest cell (no land-sea mask available)"
@@ -110,14 +125,14 @@ def _at(ds: xr.Dataset, var: str, cell: grid.Cell) -> pd.Series:
 
 
 def cells_to_store(
-    lats, lons, loc: dict, lsm: xr.DataArray | None, loc_id: str
+    lats, lons, loc: dict, lsm: xr.DataArray | None, loc_id: str, cams_lsm=None
 ) -> list[tuple[str, grid.Cell]]:
     """The default cell (nearest land cell) and, if different, the coastal cell (plain nearest cell).
 
     Decided after stage C review: the land cell is the default; the coastal cell is stored too under
     site_id grid:cams_global:<location>:coastal so the algorithm side can compare and choose.
     """
-    land = choose_cell(lats, lons, loc, lsm)
+    land = choose_cell(lats, lons, loc, lsm, cams_lsm)
     out = [(f"grid:{NAME}:{loc_id}", land)]
     coastal = grid.nearest_cell(lats, lons, loc["lat"], loc["lon"])
     if (coastal.lat, coastal.lon) != (land.lat, land.lon):
@@ -142,10 +157,24 @@ def _cell_rows(sfc, lev, cell: grid.Cell, loc_id: str, site_id: str, run, full) 
     ]
 
 
+def cell_rows_and_sites(sfc, lev, loc_id: str, loc: dict, run, lsm=None, cams_lsm=None):
+    """Rows and site records for the chosen cell(s) of one location. The site name gives the distance."""
+    full = pd.date_range(run, run + pd.Timedelta(hours=MAX_LEAD), freq="h")
+    sfc, lev = grid.lon_180(sfc), grid.lon_180(lev)
+    frames, sites = [], []
+    lats, lons = sfc.latitude.values, sfc.longitude.values
+    for site_id, cell in cells_to_store(lats, lons, loc, lsm, loc_id, cams_lsm):
+        share = f", land {cell.land_fraction}" if cell.land_fraction is not None else ""
+        km = float(grid.distance_km(loc["lat"], loc["lon"], cell.lat, cell.lon))
+        note = f"{cell.method} to {loc['lat']}, {loc['lon']} ({km:.1f} km{share})"
+        sites.append([site_id, note, cell.lat, cell.lon, "grid", NAME])
+        frames += _cell_rows(sfc, lev, cell, loc_id, site_id, run, full)
+    return frames, sites
+
+
 def to_points(raw: Path) -> Batch:
     manifest = read_manifest(raw)
     run = utc(manifest["issue_time_utc"])
-    full = pd.date_range(run, run + pd.Timedelta(hours=MAX_LEAD), freq="h")
     frames, sites = [], []
     for loc_id in manifest.get("locations", LOCATIONS):
         loc = locations()[loc_id]
@@ -157,19 +186,104 @@ def to_points(raw: Path) -> Batch:
             xr.open_dataset(raw / f"{loc_id}_surface.nc") as sfc,
             xr.open_dataset(raw / f"{loc_id}_level137.nc") as lev,
         ):
-            for site_id, cell in cells_to_store(sfc.latitude.values, sfc.longitude.values, loc, lsm, loc_id):
-                share = f", land {cell.land_fraction}" if cell.land_fraction is not None else ""
-                km = float(grid.distance_km(loc["lat"], loc["lon"], cell.lat, cell.lon))
-                sites.append(
-                    [
-                        site_id,
-                        f"{cell.method} to {loc['lat']}, {loc['lon']} ({km:.1f} km{share})",
-                        cell.lat,
-                        cell.lon,
-                        "grid",
-                        NAME,
-                    ]
-                )
-                frames += _cell_rows(sfc, lev, cell, loc_id, site_id, run, full)
+            f, st = cell_rows_and_sites(sfc, lev, loc_id, loc, run, lsm)
+            frames += f
+            sites += st
     hourly = pd.concat(frames, ignore_index=True)
+    return Batch(hourly, pd.DataFrame(sites, columns=SITE_COLUMNS), cycle_rows(hourly, manifest))
+
+
+# ---- prepared store (Argentina point lookups) ----
+
+# Mainland Argentina, the same box as smn_wrf.CROP and point.ARGENTINA_BOX: lat_min, lat_max, lon_min, lon_max
+BOX = (-55.1, -21.7, -73.6, -53.6)
+MAX_AGE = pd.Timedelta(hours=36)  # from the run time
+POINT_HALF_DEG = 0.6  # cells around the point considered for the land cell (3 cells each way)
+
+
+def static_lsm_file() -> Path:
+    """CAMS global land-sea mask for the Argentina box (static field, fetched once and kept)."""
+    return raw_dir().parent / "static" / "cams_global_lsm_argentina.nc"
+
+
+def fetch_lsm(run: pd.Timestamp) -> Path:
+    """Fetch the CAMS land-sea mask once (any run gives the same field). Returns the file."""
+    target = static_lsm_file()
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        partial = target.with_suffix(".partial")
+        request = {
+            "date": [f"{run:%Y-%m-%d}/{run:%Y-%m-%d}"],
+            "time": [f"{run:%H}:00"],
+            "leadtime_hour": ["0"],
+            "type": ["forecast"],
+            "data_format": "netcdf",
+            "variable": ["land_sea_mask"],
+            "area": ads_area(list(BOX)),
+        }
+        ads_retrieve("ADS_URL", DATASET, request, partial)
+        os.replace(partial, target)
+    return target
+
+
+def prepare(run: pd.Timestamp | None = None, now=None) -> Path:
+    """Fetch one run for the Argentina box (surface + level 137) into the store. Returns its folder.
+
+    Written to <run>.partial first and renamed when both files are there, so a half-done run is never
+    read. Keeps the newest run plus one spare.
+    """
+    run = utc(run) if run is not None else latest_run(now)
+    fetch_lsm(run)
+    folder = prepared.store_dir(NAME) / f"{run:%Y%m%d%H}"
+    partial = folder.with_name(folder.name + ".partial")
+    partial.mkdir(parents=True, exist_ok=True)
+    base = {
+        "date": [f"{run:%Y-%m-%d}/{run:%Y-%m-%d}"],
+        "time": [f"{run:%H}:00"],
+        "leadtime_hour": [str(h) for h in range(MAX_LEAD + 1)],
+        "type": ["forecast"],
+        "data_format": "netcdf",
+        "area": ads_area(list(BOX)),
+    }
+    parts = {
+        "surface": {"variable": SURFACE_VARS},
+        "level137": {"variable": LEVEL_VARS, "model_level": ["137"]},
+    }
+    for part, extra in parts.items():  # one request at a time
+        target = partial / f"{part}.nc"
+        if not target.exists():
+            ads_retrieve("ADS_URL", DATASET, base | extra, target)
+    if folder.exists():
+        shutil.rmtree(folder)
+    os.replace(partial, folder)
+    size = sum(f.stat().st_size for f in folder.iterdir()) / 1e6
+    log.info("CAMS global %s prepared for Argentina: %.1f MB", run, size)
+    prepared.remove_old(NAME)
+    return folder
+
+
+def _near(ds, loc: dict):
+    """The part of ds within POINT_HALF_DEG of the location."""
+    h = POINT_HALF_DEG
+    return grid.crop(ds, [loc["lat"] - h, loc["lat"] + h, loc["lon"] - h, loc["lon"] + h])
+
+
+def read_point(loc_id: str, loc: dict, now=None) -> Batch:
+    """Rows for one location from the newest prepared run; land cell from the CAMS land-sea mask."""
+    folder, run = prepared.newest(NAME, MAX_AGE, now)
+    lat_min, lat_max, lon_min, lon_max = BOX
+    if not (lat_min <= loc["lat"] <= lat_max and lon_min <= loc["lon"] <= lon_max):
+        raise prepared.OutsideDomain("outside the prepared Argentina box")
+    with (
+        xr.open_dataset(folder / "surface.nc") as sfc_all,
+        xr.open_dataset(folder / "level137.nc") as lev_all,
+        xr.open_dataset(static_lsm_file()) as lsm_all,
+    ):
+        sfc = _near(grid.lon_180(sfc_all), loc).load()
+        lev = _near(grid.lon_180(lev_all), loc).load()
+        lsm = grid.lon_180(lsm_all["lsm"].squeeze(drop=True))
+        share = lsm.sel(latitude=sfc.latitude, longitude=sfc.longitude, method="nearest").values
+        frames, sites = cell_rows_and_sites(sfc, lev, loc_id, loc, run, cams_lsm=share)
+    hourly = pd.concat(frames, ignore_index=True)
+    manifest = {"publish_time_utc": None, "fetched_time_utc": None, "missing_steps": []}
     return Batch(hourly, pd.DataFrame(sites, columns=SITE_COLUMNS), cycle_rows(hourly, manifest))

@@ -23,6 +23,15 @@ class Cell:
     land_fraction: float | None = None
 
 
+def lon_180(ds):
+    """Longitudes as -180..180, sorted. The ADS sends CAMS model-level fields (NO2, O3) as 0..360 but
+    surface fields as -180..180; west of Greenwich (Argentina) the two would not line up otherwise."""
+    lon = ds["longitude"]
+    if not (lon > 180).any():
+        return ds
+    return ds.assign_coords(longitude=((lon + 180) % 360) - 180).sortby("longitude")
+
+
 def crop(ds: xr.Dataset, bbox: list[float]) -> xr.Dataset:
     """Cut a lat/lon grid to bbox [lat_min, lat_max, lon_min, lon_max]; works for both latitude orders."""
     lat_min, lat_max, lon_min, lon_max = bbox

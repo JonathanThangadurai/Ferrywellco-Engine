@@ -1,5 +1,6 @@
 """Point selection: nearest land cell with the land-sea mask (the Chennai coast case)."""
 
+import pytest
 import xarray as xr
 
 from gotime_data import grid
@@ -52,3 +53,10 @@ def test_chennai_cams_own_land_sea_mask_picks_the_same_cell():
     cell = grid.nearest_land_cell(own.latitude, own.longitude, own.values, CHENNAI["lat"], CHENNAI["lon"])
     assert (round(cell.lat, 1), round(cell.lon, 1)) == (13.2, 80.0)
     assert float(own.sel(latitude=13.2, longitude=80.4)) < 0.5
+
+
+def test_longitudes_0_to_360_become_minus_180_to_180():
+    ds = xr.Dataset({"v": ("longitude", [1.0, 2.0, 3.0])}, coords={"longitude": [301.2, 301.6, 302.0]})
+    out = grid.lon_180(ds)
+    assert out["longitude"].values.tolist() == pytest.approx([-58.8, -58.4, -58.0])
+    assert grid.lon_180(out) is out  # already -180..180: unchanged

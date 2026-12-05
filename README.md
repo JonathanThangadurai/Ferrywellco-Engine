@@ -31,7 +31,8 @@ uv run gotime-data ingest ecmwf           # every raw batch not ingested yet
 uv run gotime-data read amsterdam --hours 48 --variables t2m_c pm25_ugm3
 uv run gotime-data clean
 uv run gotime-data prepare smn_wrf         # newest 00z/12z SMN WRF run once -> tiled Argentina store (~4 min)
-uv run gotime-data point -34.6037 -58.3816  # one GPS position on demand (Argentina sources; SMN from the store)
+uv run gotime-data prepare cams_global     # newest CAMS global run for the Argentina box (~2.5 min, ADS queue)
+uv run gotime-data point -34.6037 -58.3816  # one GPS position (Argentina): ~4 s with prepared stores
 uv run pytest                             # no network; small saved fixtures in tests/fixtures/
 uv run ruff check .
 ```

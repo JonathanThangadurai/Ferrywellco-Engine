@@ -116,6 +116,10 @@ humidity, wind and pollution). The chosen cell and the method are written to the
   1. surface (single-level): `particulate_matter_2.5um`, `particulate_matter_10um`, `surface_pressure`, `2m_temperature`.
   2. `nitrogen_dioxide`, `ozone` with `model_level: ["137"]` (the lowest model level, about 10 m above ground).
   **Pitfall:** NO2 and O3 exist only on model levels. Asked together with the surface fields they are **silently dropped** (no error, the file just lacks them).
+- **Longitudes** [live, 5 Dec 2026]: the ADS sends the **model-level** file (NO2, O3) with longitudes **0..360**
+  and the surface file with **-180..180**. Harmless for Chennai (80 E); west of Greenwich (Argentina) the level-137
+  cell was the box edge, not the chosen cell, until `grid.lon_180` normalised both (fixed 5 Dec 2026; the point
+  lookups of PR #13 had NO2/O3 from the wrong cell).
 - **File layout** [B]: variables `pm2p5`, `pm10` (kg m**-3), `sp` (Pa), `t2m` (K), `no2`, `go3` (kg kg**-1). Coordinates `forecast_reference_time`, `forecast_period` (timedelta) and `valid_time` (datetime). All 121 hourly steps are present for the level-137 gases too (the docs suggest 3-hourly for multi-level fields; this was not the case).
 - **Size** [B]: 0.07 + 0.06 MB per run for the Chennai box; ~40 s each, mostly queue.
 - **Grid** [B]: the 1° box gives only 3 × 3 cells (lat 12.8/13.2/13.6, lon 80.0/80.4/80.8). The nearest cell to the city point (13.08, 80.27) is 13.2 N 80.4 E, partly over sea. Sample from 16 Nov 00z at that cell: PM2.5 40–53, NO2 3–10, O3 120–150 µg m⁻³ (plausible).
@@ -223,9 +227,10 @@ humidity, wind and pollution). The chosen cell and the method are written to the
 
 ## 11. Argentina: point lookup (`gotime-data point LAT LON`)
 
-Built 5 Dec 2026 as an on-demand lookup: give a GPS position, get the hourly metrics. Only SMN WRF is
-prepared beforehand (`gotime-data prepare smn_wrf`, manual for now; a scheduler job follows when there is a
-server); the other sources are fetched per lookup into a temporary folder and nothing else is stored.
+Built 5 Dec 2026 as an on-demand lookup: give a GPS position, get the hourly metrics. SMN WRF and CAMS global
+are prepared beforehand once per run (`gotime-data prepare smn_wrf`, `gotime-data prepare cams_global`; manual
+for now, scheduler jobs follow when there is a server). ERA5 percentiles are cached per cell after the first
+request. OpenAQ is fetched live per lookup into a temporary folder.
 Verified live on 5 Dec 2026 ([live, 5 Dec 2026] below).
 
 | Need | Source | Grid / reach | Role |
@@ -276,25 +281,31 @@ CAMS global is coarse: one cell covers most of greater Buenos Aires, so air valu
 
 ### CAMS global at a point [live, 5 Dec 2026]
 
-- The point request uses a box of 1.2 deg (0.6 each way) and the plain nearest 0.4 deg cell, because there is no
-  land-sea mask for an ad hoc point (the ECMWF mask exists only after an ECMWF fetch). The site name gives the
-  distance from the point to the cell centre.
+- **Prepared store** (`gotime-data prepare cams_global [--run YYYYMMDDHH]`): the newest run (00z/12z, ready 12 h
+  after the run) for the mainland Argentina box (same box as SMN), surface + model level 137 as for Chennai, in
+  `<root>/prepared/cams_global/YYYYMMDDHH/`. Newest run plus one spare. Measured, 00z run of 5 Dec: **142 s**
+  (three ADS requests, mostly queue), **8.0 MB** per run (83 x 51 cells x 121 h), peak memory 138 MB.
+- **Land-sea mask**: CAMS's own `land_sea_mask` for the box, fetched once with the first prepare and kept in
+  `<root>/static/cams_global_lsm_argentina.nc` (34 KB; static). The point uses the nearest cell with lsm >= 0.5
+  within 0.6 deg; the plain nearest cell is stored too as `:coastal` when it differs. The site name gives the
+  distance from the point to the cell centre and the land share.
+- **Point read**: not prepared, older than 36 h (from the run time) or outside the box -> the lookup reports it
+  as `cams_global_store` and makes a live request for the point instead (slow: minutes in the ADS queue).
 - **Tie case**: cell centres are multiples of 0.4 deg. A point halfway between two centres (e.g. lat -34.6 lies
   between -34.4 and -34.8) gets whichever is a hair closer, so a few hundred metres decide which cell is used.
-  Buenos Aires (-34.6037) gets -34.8, -58.4 (21.9 km south); -34.4, -58.4 would have been 22.6 km.
-- Buenos Aires: cell -34.8, -58.4 covers -35.0..-34.6, -58.6..-58.2, the southern part of the metro area,
-  mostly land. The neighbouring cell to the north (-34.4) includes part of the Rio de la Plata.
-- Open: to choose a land cell without running ECMWF, request CAMS's own `land_sea_mask` once for the Argentina
-  box and keep it in `static/` (it gave the same choice as the ECMWF share for Chennai, section 2). Not built.
-- Cordoba: -31.6, -64.0 (26.8 km). Mendoza: -32.8, -68.8 (10.8 km).
+  Buenos Aires (-34.6037) gets -34.8, -58.4 (21.9 km south); -34.4, -58.4 would have been 22.7 km.
+- **Chosen cells** (CAMS lsm): Buenos Aires -34.8, -58.4 (21.9 km, land 0.82; the cell to the north, -34.4, has
+  0.52, and -34.4/-58.0 over the Rio de la Plata 0.33); Cordoba -31.6, -64.0 (26.8 km, land 1.0); Mendoza
+  -32.8, -68.8 (10.8 km, land 1.0). Same cells as the plain nearest choice.
 
-### OpenAQ around the points [live, 5 Dec 2026] (INTERNAL ONLY)
+### Measured air: OpenAQ around the points [live, 5 Dec 2026] (INTERNAL ONLY)
 
-- Buenos Aires, 25 km: 10 locations listed, **1 active**: a low-cost sensor in Palermo (4.4 km from the point),
-  PM2.5 only, data in 98 % of the hours of the last 2 days. The city's three reference monitors (CO, NO2, PM10)
-  last reported on 22 Oct 2026; an ACUMAR station (NO2, O3, PM) last reported in June 2024. **No active NO2 or O3.**
-- Cordoba: 1 active station (municipal environmental observatory). Mendoza: none ("no rows").
-- So OpenAQ can check the PM2.5 forecast in Buenos Aires, not NO2/O3.
+- **Buenos Aires gap**: 10 locations within 25 km, **1 active**: a low-cost sensor in Palermo (4.4 km from the
+  point), **PM2.5 only**, data in 98 % of the hours of the last 2 days. The city's three **reference monitors**
+  (CO, NO2, PM10) **stopped on 22 Oct 2026**; an ACUMAR station (NO2, O3, PM) last reported in June 2024.
+  **No active NO2 or O3**, so only the PM2.5 forecast can be checked against measurements there.
+- **Cordoba**: 1 active station (municipal environmental observatory). **Mendoza**: none ("no rows").
+- OpenAQ is fetched live per lookup (one request per station and sensor): about 3 s of a warm Buenos Aires lookup.
 
 ### ERA5 time series [live, 5 Dec 2026]
 
@@ -302,24 +313,37 @@ CAMS global is coarse: one cell covers most of greater Buenos Aires, so air valu
   `date` = `YYYY-01-01/YYYY-12-31`). No new licence had to be accepted. About 1 min, 2.1 MB.
 - **Format**: a zip (even with `data_format: netcdf`) with one NetCDF file; dimension `valid_time` (175320 hours),
   variable `t2m` in K, scalar `latitude`/`longitude` of the 0.25 deg cell (Buenos Aires: -34.5, -58.5).
+- **Cache**: the result per ERA5 0.25 deg cell is kept permanently in `<root>/static/era5_climate/<lat>_<lon>.json`
+  with the years and time zone used (Buenos Aires: `-34.50_-58.50.json`, 2006-2025). A later lookup in the same
+  cell and time zone reads it (status `ok (cache hit)`). The point's cell is predicted by rounding to 0.25 deg; a
+  point exactly halfway between cells may miss the cache and is fetched again (only slower). Not refreshed when a
+  new year completes (the years are recorded in the file).
 - We report the 75th, 90th and 99th percentiles of the daily mean temperature (local days) in the local warm season:
   May-Sep in the north, **Nov-Mar in the south**. Licence CC BY 4.0 (Copernicus Climate Change Service).
 - Results (2006-2025, daily mean T): Buenos Aires Nov-Mar p75 24.9, p90 26.5, p99 29.3 C (3024 days);
   Cordoba 24.1 / 25.9 / 28.8; Mendoza 26.6 / 28.6 / 31.3; Amsterdam May-Sep 18.3 / 20.3 / 24.5.
 
-### Live lookups, 5 Dec 2026 (12z SMN run prepared)
+### Live lookups, 5 Dec 2026
 
-| Point | SMN WRF point | CAMS cell | OpenAQ | wall time |
-|---|---|---|---|---|
-| Buenos Aires -34.6037, -58.3816 | 1.2 km | -34.8, -58.4 (21.9 km) | 1 station | 95 s |
-| Cordoba -31.4201, -64.1888 | 2.2 km | -31.6, -64.0 (26.8 km) | 1 station | 1029 s |
-| Mendoza -32.8895, -68.8458 | 0.8 km | -32.8, -68.8 (10.8 km) | none | 186 s |
-| Amsterdam 52.37, 4.90 | outside the domain -> ECMWF | 52.4, 4.8 (7.6 km, land 0.85) | 24 stations | 276 s |
+With prepared stores (SMN 12z, CAMS 00z of 5 Dec), command line wall time including Python start:
 
-The wall time is almost all ADS/CDS (CAMS global needs two requests, ERA5 one); it depends on their queues. The
-SMN part is 0.1 s. Buenos Aires values for 5-8 Dec: 28-31 C in the afternoon, 19-23 C at night, solar radiation
-0 at night and up to ~1080 W/m2 around local noon, dry (0.03 mm in 72 h), a front on 7 Dec in the evening
-(wind 9.6 m/s, 31 -> 21 C).
+| Point | SMN WRF point | CAMS cell | ERA5 | OpenAQ | wall time |
+|---|---|---|---|---|---|
+| Buenos Aires, climate cache cold | 1.2 km | -34.8, -58.4 (21.9 km, land 0.82) | stored | 1 station | 6.0 s |
+| Buenos Aires, climate cache warm | same | same | hit | 1 station | **4.0 s** |
+| Buenos Aires, warm, `--no-openaq` | same | same | hit | skipped | **1.7 s** |
+| Cordoba -31.4201, -64.1888 | 2.2 km | -31.6, -64.0 (26.8 km) | stored | 1 station | 6.0 s |
+| Mendoza -32.8895, -68.8458 | 0.8 km | -32.8, -68.8 (10.8 km) | stored | none | 2.8 s |
+| Rosario -32.9468, -60.6393 (new ERA5 cell) | ok | ok | stored | none | 36 s |
+
+Parts of the warm Buenos Aires lookup: imports 0.2 s, SMN store 0.08 s, CAMS store 0.3 s, ERA5 cache ~0 s,
+OpenAQ live ~3 s. The "cold" Buenos Aires/Cordoba/Mendoza ERA5 requests were answered quickly because the CDS
+had the identical requests from earlier the same day; a cell never asked before (Rosario) took ~35 s.
+
+Before the stores (first live run, SMN prepared only): Buenos Aires 95 s, Cordoba 1029 s, Mendoza 186 s,
+Amsterdam 276 s (SMN outside the domain -> ECMWF; CAMS live). The wall time then was almost all ADS/CDS queue.
+Buenos Aires values for 5-8 Dec: 28-31 C in the afternoon, 19-23 C at night, solar radiation 0 at night and up to
+~1080 W/m2 around local noon, dry (0.03 mm in 72 h), a front on 7 Dec in the evening (wind 9.6 m/s, 31 -> 21 C).
 
 ### Time zone
 

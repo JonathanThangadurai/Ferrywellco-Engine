@@ -40,7 +40,9 @@ def test_only_location_is_temporary():
 
 
 @pytest.fixture
-def stubs(monkeypatch):
+def stubs(storage, monkeypatch):
+    """Every source stubbed; empty storage root, so no prepared CAMS store exists (live CAMS stub answers)."""
+
     def smn_fails(*a, **k):
         raise smn_wrf.NotPrepared("not prepared: run `gotime-data prepare smn_wrf`")
 
@@ -74,3 +76,18 @@ def test_smn_answers_and_ecmwf_is_skipped(stubs, monkeypatch):
     result = point.lookup(-34.6, -58.38, hours=24, openaq=False, local_climate=False, now=NOW)
     assert result.sources["smn_wrf"] == "ok" and result.sources["ecmwf_ifs"].startswith("skipped")
     assert result.table()["t2m_c"].eq(25.0).all()
+
+
+def test_cams_store_is_used_when_prepared(stubs, monkeypatch):
+    air = {"pm25_ugm3": 7.0, "pm10_ugm3": 9.0, "no2_ugm3": 10.0, "o3_ugm3": 60.0}
+    monkeypatch.setattr(cams_global, "read_point", lambda *a, **k: batch("cams_global", air))
+    monkeypatch.setattr(cams_global, "fetch", lambda *a, **k: pytest.fail("no live CAMS request expected"))
+    result = point.lookup(-34.6, -58.38, hours=24, openaq=False, local_climate=False, now=NOW)
+    assert result.sources["cams_global"] == "ok" and "cams_global_store" not in result.sources
+    assert result.table()["pm25_ugm3"].eq(7.0).all()
+
+
+def test_cams_falls_back_to_a_live_request_when_not_prepared(stubs):
+    result = point.lookup(-34.6, -58.38, hours=24, openaq=False, local_climate=False, now=NOW)
+    assert result.sources["cams_global_store"].startswith("not prepared")
+    assert result.sources["cams_global"] == "ok"  # the live (stubbed) request
