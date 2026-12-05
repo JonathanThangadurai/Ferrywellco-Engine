@@ -221,10 +221,58 @@ humidity, wind and pollution). The chosen cell and the method are written to the
 - **Duplicates**: stations list some pollutants twice (one sensor empty, one with values, sometimes in
   different units). We keep the non-empty sensor; if both have values, the one with more hours, and log the other.
 
+## 11. Argentina: point lookup (`gotime-data point LAT LON`)
+
+Built 5 Dec 2026 as an on-demand lookup: give a GPS position, get the hourly metrics. Nothing is stored and
+nothing is scheduled yet. Facts marked [docs] come from the providers' documentation and are **not yet
+verified live** (the build environment could not reach the data hosts); the first live run checks them.
+
+| Need | Source | Grid / reach | Role |
+|---|---|---|---|
+| Weather (T, RH, wind, solar radiation, rain) | SMN WRF deterministic | 4 km, hourly, 0-72 h | main |
+| Weather | ECMWF IFS open data (section 1) | 0.1 deg, 3-hourly, 0-96 h | fallback when SMN fails |
+| Air quality (PM2.5, PM10, NO2, O3) | CAMS global (section 3) | 0.4 deg (~40 km), hourly, 0-120 h | main |
+| Measured air quality | OpenAQ (section 10), 25 km around the point | stations | INTERNAL check only |
+| Local climate ("hot for here") | ERA5 time series (CDS `reanalysis-era5-single-levels-timeseries`) | 0.25 deg cell | percentiles |
+
+Not available for Argentina: pollen (CAMS pollen is Europe only; the score must say "not assessed", never 0).
+CAMS global is coarse: one cell covers most of greater Buenos Aires, so air values describe the area, not the street.
+
+### SMN WRF [docs]
+
+- **What**: deterministic WRF 4.0 run by the Servicio Meteorologico Nacional (Argentina), initialised from GFS.
+  Domain: Argentina, Chile, Uruguay, Paraguay and parts of Bolivia and Brazil. Lambert conformal, centre -35, -65,
+  1249 x 999 points (~4 km), 2-D `lat`/`lon` arrays.
+- **Access**: public S3 bucket `smn-ar-wrf` (us-west-2), no key. Path
+  `DATA/WRF/DET/{YYYY}/{MM}/{DD}/{HH}/WRFDETAR_01H_{YYYYMMDD}_{HH}_{FFF}.nc`, runs 00/06/12/18 UTC, `FFF` = 000-072
+  (hourly files; 10-minute rain and daily Tmin/Tmax files exist too, not used). Times are UTC.
+- **Variables used**: `T2` (deg C), `HR2` (%), `magViento10` (m/s), `PP` (mm in the hour ending at the file time),
+  `ACSWDNB` (J/m2 accumulated since the run start). `T2` and `magViento10` are **debiased by SMN against surface
+  stations**; when that step fails SMN publishes raw model values instead.
+- **How we read it**: the nearest grid point (max 5 km away, else "outside the domain"), then only a 3 x 3 window
+  per hourly file by HTTP range requests (`RangeFile`, 1 MiB blocks). Bytes read per run are logged and kept in
+  the manifest: check them on the first live run, because they depend on SMN's internal chunking.
+- **Time stamps**: instant values at the file time; `PP` and `ACSWDNB` (as a mean W/m2) at the start of their hour.
+- **Licence**: Creative Commons Attribution 2.5 Argentina. Attribution: "Servicio Meteorologico Nacional (SMN-Arg),
+  WRF deterministic forecast".
+
+### ERA5 time series [docs]
+
+- One CDS request per point: hourly `2m_temperature` for the last 20 complete years (`location` = latitude/longitude,
+  `date` = `YYYY-01-01/YYYY-12-31`). Uses the existing CDS key; the dataset licence may need accepting once.
+- We report the 75th, 90th and 99th percentiles of the daily mean temperature (local days) in the local warm season:
+  May-Sep in the north, **Nov-Mar in the south**. Licence CC BY 4.0 (Copernicus Climate Change Service).
+
+### Time zone
+
+All of mainland Argentina is UTC-3 without daylight saving time; inside the Argentina box the lookup uses
+`America/Argentina/Buenos_Aires`, elsewhere UTC unless `--tz` is given.
+
 ## Test fixtures (public repo)
 
 `tests/fixtures/` holds small cut-down copies of real ECMWF, CAMS (Europe, global, land-sea mask), EEA and KNMI
 data. All are CC BY 4.0 and may be redistributed with attribution; `tests/fixtures/README.md` lists the origin and
 attribution per folder (EEA: exact licence wording still to confirm, see section 4). The OpenAQ fixture is
-**synthetic** (made-up values in the OpenAQ format); real OpenAQ data is never committed.
+**synthetic** (made-up values in the OpenAQ format); real OpenAQ data is never committed. The SMN WRF and ERA5
+time-series tests build synthetic files inside the test; no Argentine data is committed.
 

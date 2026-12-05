@@ -59,6 +59,11 @@ Target server: Hetzner VPS, 4 GB RAM, 40 GB disk.
 - `climatology/`: frozen KNMI daily TG 2006 to 2026-11-10, cannot be downloaded again. Read-only.
 - Test days: 25-hour day 2026-10-25 and 23-hour day 2027-03-28 (Europe/Amsterdam).
 
+- Argentina point lookup (`gotime_data/point.py`, `gotime-data point LAT LON`): SMN WRF 4 km (main weather, no key,
+  range reads), ECMWF fallback, CAMS global air, OpenAQ (internal), ERA5 time-series percentiles (warm season
+  Nov-Mar in the south). On demand, nothing stored. SMN facts in docs/data-sources.md section 11 are [docs] until
+  the first live run. No pollen for Argentina (not assessed).
+
 ## Stage status
 
 - [x] Stage A: facts and design (skeleton, data-sources, pipeline design, open questions). Approved 2026-11-17.
@@ -74,3 +79,5 @@ Target server: Hetzner VPS, 4 GB RAM, 40 GB disk.
   checks), CI + nightly/weekly source checks, golden/property/e2e tests, docs. Merged (PR #1).
 - GitHub Actions secrets: KNMI_API_KEY, KNMI_EDR_API_KEY, COPERNICUS_KEY, OPENAQ_API_KEY; variables: ADS_URL, CDS_URL.
   Heartbeats: HC_PING_INGEST/PRECOMPUTE/MONITOR (env; never log or commit).
+- [ ] Argentina point lookup: built on branch `argentina-point-lookup` with synthetic tests (147 pass);
+  live run on a machine with network access still to do before review.

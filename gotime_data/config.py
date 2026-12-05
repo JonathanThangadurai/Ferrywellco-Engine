@@ -6,6 +6,8 @@ working files, because cfgrib and cdsapi need a real file on disk.
 """
 
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import cache
 from pathlib import Path
 
@@ -19,10 +21,29 @@ RAW_RETENTION_DAYS = 2
 LIVE_RETENTION_DAYS = 10
 
 
+# A point lookup (gotime_data/point.py) runs the sources for one ad hoc location instead of the
+# configured cities. While it runs, locations() returns only that location.
+_override: ContextVar[dict[str, dict] | None] = ContextVar("locations_override", default=None)
+
+
 @cache
+def _configured_locations() -> dict[str, dict]:
+    return yaml.safe_load(LOCATIONS_FILE.read_text())["locations"]
+
+
 def locations() -> dict[str, dict]:
     """All locations by id: name, lat, lon, tz, bbox [lat_min, lat_max, lon_min, lon_max]."""
-    return yaml.safe_load(LOCATIONS_FILE.read_text())["locations"]
+    return _override.get() or _configured_locations()
+
+
+@contextmanager
+def only_location(loc_id: str, loc: dict):
+    """Run the block with locations() = {loc_id: loc} (used by the point lookup)."""
+    token = _override.set({loc_id: loc})
+    try:
+        yield
+    finally:
+        _override.reset(token)
 
 
 def storage_root() -> str:
