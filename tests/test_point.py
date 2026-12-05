@@ -66,7 +66,7 @@ def test_ecmwf_takes_over_when_smn_fails(stubs):
 
 def test_daily_air_uses_who_averaging_periods(stubs):
     result = point.lookup(-34.6, -58.38, hours=24, openaq=False, local_climate=False, now=NOW)
-    assert {"pm25_ugm3_max_mean24h", "o3_ugm3_max8h"} <= set(result.daily.columns)
+    assert {"pm25_ugm3_max_mean24h", "o3_ugm3_max_mean8h"} <= set(result.daily.columns)
     assert result.daily["pm25_ugm3_max_mean24h"].dropna().eq(12.0).all()
 
 

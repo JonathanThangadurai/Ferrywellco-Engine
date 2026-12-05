@@ -14,3 +14,4 @@ CC BY 4.0; it has been cropped and cut down (modified). Full attribution per sou
 | `eea_e2a/202611171000/` | EEA E2a, one NO2 sampling point in Greater Amsterdam, 14–17 Nov 2026 | CC BY 4.0, "Source: European Environment Agency (EEA)" |
 | `knmi_hourly/202611170600/` | KNMI hourly observations, Schiphol, 16 Nov 2026 (EDR CoverageJSON) | CC BY 4.0, "Source: KNMI" |
 | `openaq/202611171445/` | **SYNTHETIC.** Made-up values in the OpenAQ v3 format. Real OpenAQ data is never committed to this public repo. | n/a |
+| `e2e/prepared/`, `e2e/static/` | **SYNTHETIC.** Prepared SMN WRF and CAMS global stores and climate cache entries for `/v1/conditions` (Buenos Aires, Cordoba, Mendoza), made by `uv run python -m tests.e2e.make_snapshot conditions`. Constant made-up values in the layout of the real stores; no SMN, CAMS or ERA5 data. | n/a |

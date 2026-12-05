@@ -1,13 +1,15 @@
 openapi: 3.1.0
 info:
   title: GOTime API
-  version: 0.1.0
+  version: 0.2.0
   description: |
     DRAFT. Request and response fields are a draft, to agree with the partner. Guidance fields (window,
     intensity_hint, indoor_alternative, reasons) are also a draft, to agree with the health engine.
 
     GOTime gives wellness guidance on when and how to be active outside. It is not a health service.
     Answers come from a snapshot computed once per forecast cycle (see docs/api-design.md).
+    /conditions (0.2.0, test endpoint, Argentina only) returns the data behind guidance for one point:
+    hourly weather and air quality, daily air means and the local climate, from prepared stores.
 
     Conventions:
     - Units are in field names (`distance_km`, `duration_min`, `forecast_age_h`).
@@ -79,6 +81,50 @@ paths:
         '401': {$ref: '#/components/responses/Problem'}
         '429': {$ref: '#/components/responses/ProblemRetry'}
         '503': {$ref: '#/components/responses/ProblemRetry'}
+
+  /conditions:
+    get:
+      operationId: getConditions
+      summary: Hourly weather and air quality, daily air means and local climate for one point (Argentina, test)
+      description: |
+        Mainland Argentina only (lat -55.1..-21.7, lon -73.6..-53.6); elsewhere 422 not-covered.
+        Weather from the SMN WRF 4 km forecast, air quality from CAMS global (0.4 deg), local climate from ERA5.
+        Reads data prepared once per forecast run; a source that is not prepared or too old is listed as
+        `unavailable` in `data.sources` and its values are null. The first request in a new ERA5 0.25 deg cell
+        can take 30-40 s (the climate is fetched once, then cached). Pollen is not assessed.
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - name: lat
+          in: query
+          required: true
+          description: Latitude in degrees; rounded to 2 decimals on arrival.
+          schema: {type: number, minimum: -90, maximum: 90}
+          example: -34.6037
+        - name: lon
+          in: query
+          required: true
+          description: Longitude in degrees; rounded to 2 decimals on arrival.
+          schema: {type: number, minimum: -180, maximum: 180}
+          example: -58.3816
+        - name: hours
+          in: query
+          required: false
+          description: Hours from the current hour (default 72).
+          schema: {type: integer, minimum: 1, maximum: 72, default: 72}
+      responses:
+        '200':
+          description: Conditions (sources may be `unavailable`; see data.sources)
+          headers:
+            X-Request-ID: {$ref: '#/components/headers/RequestId'}
+            Cache-Control: {$ref: '#/components/headers/CacheControl'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ConditionsResponse'}
+        '400': {$ref: '#/components/responses/Problem'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '422': {$ref: '#/components/responses/Problem'}
+        '429': {$ref: '#/components/responses/ProblemRetry'}
+        '500': {$ref: '#/components/responses/Problem'}
 
   /health:
     get:
@@ -349,6 +395,119 @@ components:
               dates_available: {type: array, items: {type: string, format: date}}
               forecast_until: {type: string, format: date-time}
               data_status: {type: string, enum: [ok, degraded, unavailable]}
+
+    NumberOrNull:
+      description: A value, or null when it is missing (the source is unavailable or the hour is beyond its forecast).
+      oneOf:
+        - {type: number}
+        - {type: 'null'}
+
+    ConditionsResponse:
+      description: Draft, to agree with the partner. Units are in the field names.
+      type: object
+      additionalProperties: false
+      required: [request_id, location, hourly, daily_air, local_climate, pollen, data]
+      properties:
+        request_id: {type: string}
+        location:
+          type: object
+          additionalProperties: false
+          required: [lat, lon, timezone, grid_points]
+          properties:
+            lat: {type: number, description: The request latitude rounded to 2 decimals.}
+            lon: {type: number, description: The request longitude rounded to 2 decimals.}
+            timezone: {type: string, examples: [America/Argentina/Buenos_Aires]}
+            grid_points:
+              type: array
+              description: The model grid point or cell used per source (CAMS - nearest land cell).
+              items:
+                type: object
+                additionalProperties: false
+                required: [source, lat, lon, distance_km]
+                properties:
+                  source: {type: string, enum: [smn_wrf, cams_global]}
+                  lat: {type: number}
+                  lon: {type: number}
+                  distance_km: {type: number, minimum: 0, description: From the rounded point to the grid point, 1 decimal.}
+        hourly:
+          type: array
+          description: One entry per hour from the current hour; `hours` entries.
+          items:
+            type: object
+            additionalProperties: false
+            required: [time, t2m_c, rh2m_pct, wind10m_ms, ssrd_wm2, precip_mm, pm25_ugm3, pm10_ugm3, no2_ugm3, o3_ugm3]
+            properties:
+              time: {type: string, format: date-time, description: Start of the hour, local offset.}
+              t2m_c: {$ref: '#/components/schemas/NumberOrNull', description: 2 m temperature (deg C) at the hour.}
+              rh2m_pct: {$ref: '#/components/schemas/NumberOrNull', description: 2 m relative humidity (%) at the hour, at most 100.}
+              wind10m_ms: {$ref: '#/components/schemas/NumberOrNull', description: 10 m wind speed (m/s) at the hour.}
+              ssrd_wm2: {$ref: '#/components/schemas/NumberOrNull', description: Mean solar radiation at the surface (W/m2) over the hour that starts at `time`.}
+              precip_mm: {$ref: '#/components/schemas/NumberOrNull', description: Precipitation (mm) in the hour that starts at `time`.}
+              pm25_ugm3: {$ref: '#/components/schemas/NumberOrNull'}
+              pm10_ugm3: {$ref: '#/components/schemas/NumberOrNull'}
+              no2_ugm3: {$ref: '#/components/schemas/NumberOrNull'}
+              o3_ugm3: {$ref: '#/components/schemas/NumberOrNull'}
+        daily_air:
+          type: array
+          description: Per local date in the hourly range, the WHO averaging periods.
+          items:
+            type: object
+            additionalProperties: false
+            required: [date, pm25_ugm3_max_mean24h, pm10_ugm3_max_mean24h, no2_ugm3_max_mean24h, o3_ugm3_max_mean8h]
+            properties:
+              date: {type: string, format: date}
+              pm25_ugm3_max_mean24h: {$ref: '#/components/schemas/NumberOrNull', description: Highest 24-hour mean ending on that date.}
+              pm10_ugm3_max_mean24h: {$ref: '#/components/schemas/NumberOrNull'}
+              no2_ugm3_max_mean24h: {$ref: '#/components/schemas/NumberOrNull'}
+              o3_ugm3_max_mean8h: {$ref: '#/components/schemas/NumberOrNull', description: Maximum 8-hour mean of the day.}
+        local_climate:
+          type: object
+          additionalProperties: false
+          required: [status]
+          description: Present values only when status = ok.
+          properties:
+            status: {type: string, enum: [ok, unavailable]}
+            season: {type: string, examples: [Nov-Mar]}
+            first_year: {type: integer}
+            last_year: {type: integer}
+            n_days: {type: integer}
+            t2m_c_daily_mean_p75: {type: number, description: 75th percentile of the daily mean temperature in the local warm season.}
+            t2m_c_daily_mean_p90: {type: number}
+            t2m_c_daily_mean_p99: {type: number}
+            era5_cell:
+              type: object
+              additionalProperties: false
+              properties:
+                lat: {type: [number, 'null']}
+                lon: {type: [number, 'null']}
+        pollen:
+          type: object
+          additionalProperties: false
+          required: [status]
+          properties:
+            status: {type: string, enum: [not_assessed]}
+        data:
+          type: object
+          additionalProperties: false
+          required: [status, sources, attribution]
+          properties:
+            status: {type: string, enum: [ok, degraded, unavailable], description: Worst status of the sources.}
+            sources:
+              type: array
+              items:
+                type: object
+                additionalProperties: false
+                required: [source, status]
+                description: issue_time and forecast_age_h for available forecast sources; reason when unavailable.
+                properties:
+                  source: {type: string, enum: [smn_wrf, cams_global, era5]}
+                  status: {type: string, enum: [ok, degraded, unavailable]}
+                  reason: {type: string, enum: [not_prepared, stale, not_covered, error]}
+                  issue_time: {type: string, format: date-time, description: Forecast run time (UTC).}
+                  forecast_age_h: {type: number, minimum: 0, description: Request time minus issue time, 1 decimal.}
+            attribution:
+              type: array
+              items: {type: string}
 
     Problem:
       description: RFC 9457 problem details with a stable code. Never echoes input values.

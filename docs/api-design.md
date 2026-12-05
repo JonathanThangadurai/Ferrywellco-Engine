@@ -193,3 +193,27 @@ never echo input values.
    `latest_start`. The API refuses an engine result that breaks this (500 `engine-error`).
 
 Open questions: health engine (`engine-interface.md`) and partner integration (`partner-guide.md`).
+
+## 11. Conditions endpoint (Argentina test, API 0.2.0)
+
+`GET /v1/conditions?lat=&lon=&hours=` lets an external tester see the data behind guidance for one point in
+mainland Argentina (`openapi.yaml`, `partner-guide.md`). It is an exception to section 1: it does not use the
+snapshot, so it works without precompute.
+
+- **Reads only prepared data** (`gotime_data.point.lookup_prepared`): the SMN WRF and CAMS global stores made
+  by `gotime-data prepare smn_wrf | cams_global` and the ERA5 climate cache. It never starts a forecast
+  download (no live SMN, CAMS or ECMWF request, no ECMWF fallback) and never uses OpenAQ (internal only).
+  The one download: a climate cell that is not cached yet is fetched once (30-40 s, one CDS request at a
+  time per process) and cached; the request waits for it.
+- **Status per source:** `unavailable` with `reason` `not_prepared` (no store), `stale` (SMN older than 24 h,
+  CAMS older than 36 h, from the run time), `not_covered` or `error`; otherwise `ok`/`degraded` by data age
+  with `freshness_h` in `config/serving.yaml` (SMN ok up to 18 h, CAMS global up to 24 h). An unavailable source
+  gives `null` values, not an error: the endpoint answers 200 whenever the point is covered.
+- **Errors:** query values are checked strictly (unknown parameters too) and give `400 invalid-request`
+  with field names only; outside the Argentina box `422 not-covered`; key and rate limit as everywhere.
+- **Speed (laptop, real stores, 5 Dec 2026):** 0.15 s per request after the first (0.66 s cold start).
+- **Privacy:** the point arrives in the query string, so it is part of the URL. Our request log records only
+  the route (no query), and Caddy writes no access log. Anything in front of us that logs URLs (e.g. a
+  tunnel provider) can see the point; use test points there (`operations.md`).
+- Grid points: the SMN point and the CAMS land cell (CAMS's own land-sea mask), with the distance from the
+  rounded point. The CAMS `:coastal` alternative cell is not shown.

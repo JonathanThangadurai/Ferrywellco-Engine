@@ -1,0 +1,15 @@
+{
+ "variable": "daily mean t2m_c, warm season",
+ "season": "Nov-Mar",
+ "p75_c": 24.9,
+ "p90_c": 26.5,
+ "p99_c": 29.3,
+ "n_days": 3024,
+ "first_year": 2006,
+ "last_year": 2025,
+ "era5_cell_lat": -33.0,
+ "era5_cell_lon": -68.75,
+ "source": "era5",
+ "tz": "America/Argentina/Buenos_Aires",
+ "synthetic": true
+}

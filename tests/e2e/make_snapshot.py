@@ -6,6 +6,11 @@ container with GOTIME_TEST_NOW. Rebuild it on purpose only, e.g. after a Sandbox
     uv run python -m tests.e2e.make_snapshot
 
 then update the golden files (UPDATE_GOLDEN=1 uv run pytest tests/test_golden.py) in the same commit.
+
+The SYNTHETIC prepared stores and climate cache for /v1/conditions (Buenos Aires, Cordoba, Mendoza; runs
+of 19 Nov 2026 00z, fresh at the "fresh" clock) are built separately, without touching the snapshot:
+
+    uv run python -m tests.e2e.make_snapshot conditions
 """
 
 import os
@@ -42,5 +47,37 @@ def build(out: Path = OUT) -> str:
     return sid
 
 
+def build_conditions(out: Path = OUT) -> None:
+    """Synthetic SMN WRF and CAMS global stores and climate cache entries (out/prepared, out/static)."""
+    import pandas as pd
+
+    from tests.api_support import (
+        CITIES_AR,
+        synthetic_cams_store,
+        synthetic_climate_cache,
+        synthetic_smn_store,
+    )
+
+    run = pd.Timestamp(ISSUE, tz="UTC")
+    for folder in ("prepared", "static"):
+        shutil.rmtree(out / folder, ignore_errors=True)
+    old = os.environ.get("GOTIME_STORAGE_ROOT")
+    os.environ["GOTIME_STORAGE_ROOT"] = str(out)
+    try:
+        synthetic_smn_store(run, tuple(CITIES_AR.values()))
+        synthetic_cams_store(run)
+        synthetic_climate_cache()
+    finally:
+        if old is None:
+            os.environ.pop("GOTIME_STORAGE_ROOT", None)
+        else:
+            os.environ["GOTIME_STORAGE_ROOT"] = old
+
+
 if __name__ == "__main__":
-    print(build())
+    import sys
+
+    if sys.argv[1:] == ["conditions"]:
+        build_conditions()
+    else:
+        print(build())
