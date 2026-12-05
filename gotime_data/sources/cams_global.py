@@ -1,4 +1,4 @@
-"""CAMS global composition forecast, runs 00/12 UTC, 0-120 h hourly, Chennai (ADS).
+"""CAMS global composition forecast, runs 00/12 UTC, 0-120 h hourly, Chennai and point lookups (ADS).
 
 Two requests per run: PM2.5/PM10 with surface pressure and 2 m temperature at the surface, and NO2/O3
 at model level 137 (the lowest level; they are silently dropped if asked together with surface fields).
@@ -49,10 +49,12 @@ def latest_run(now=None) -> pd.Timestamp:
     return run if now >= run + READY_AFTER else run - pd.Timedelta(hours=12)
 
 
-def fetch(now=None) -> Path:
+def fetch(now=None, location_ids: list[str] | None = None) -> Path:
+    """Download the newest run for location_ids (default LOCATIONS). The manifest records which."""
     run = latest_run(now)
     out = batch_dir(NAME, f"{run:%Y%m%d%H}")
-    for loc_id in LOCATIONS:
+    location_ids = location_ids or LOCATIONS
+    for loc_id in location_ids:
         base = {
             "date": [f"{run:%Y-%m-%d}/{run:%Y-%m-%d}"],
             "time": [f"{run:%H}:00"],
@@ -77,6 +79,7 @@ def fetch(now=None) -> Path:
             "publish_time_utc": None,
             "fetched_time_utc": now_utc(),
             "missing_steps": [],
+            "locations": location_ids,
         },
     )
     return out
@@ -144,7 +147,7 @@ def to_points(raw: Path) -> Batch:
     run = utc(manifest["issue_time_utc"])
     full = pd.date_range(run, run + pd.Timedelta(hours=MAX_LEAD), freq="h")
     frames, sites = [], []
-    for loc_id in LOCATIONS:
+    for loc_id in manifest.get("locations", LOCATIONS):
         loc = locations()[loc_id]
         lsm = None
         if lsm_file(loc_id).exists():
@@ -155,11 +158,12 @@ def to_points(raw: Path) -> Batch:
             xr.open_dataset(raw / f"{loc_id}_level137.nc") as lev,
         ):
             for site_id, cell in cells_to_store(sfc.latitude.values, sfc.longitude.values, loc, lsm, loc_id):
-                share = f" (land {cell.land_fraction})" if cell.land_fraction is not None else ""
+                share = f", land {cell.land_fraction}" if cell.land_fraction is not None else ""
+                km = float(grid.distance_km(loc["lat"], loc["lon"], cell.lat, cell.lon))
                 sites.append(
                     [
                         site_id,
-                        f"{cell.method} to {loc['lat']}, {loc['lon']}{share}",
+                        f"{cell.method} to {loc['lat']}, {loc['lon']} ({km:.1f} km{share})",
                         cell.lat,
                         cell.lon,
                         "grid",

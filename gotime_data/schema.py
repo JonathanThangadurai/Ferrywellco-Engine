@@ -36,7 +36,17 @@ CYCLE_COLUMNS = [
 
 KINDS = {"forecast", "observation", "reanalysis"}
 STATUSES = {"ok", "missing", "interpolated"}
-SOURCES = {"ecmwf_ifs", "cams_eu", "cams_global", "eea_e2a", "eea_e1a", "knmi_hourly", "era5", "openaq"}
+SOURCES = {
+    "ecmwf_ifs",
+    "smn_wrf",
+    "cams_eu",
+    "cams_global",
+    "eea_e2a",
+    "eea_e1a",
+    "knmi_hourly",
+    "era5",
+    "openaq",
+}
 # Internal sources are used for verification only and never appear in output for partners.
 # OpenAQ: its terms do not allow building a competing service on its API (docs/data-sources.md).
 INTERNAL_SOURCES = {"openaq"}
@@ -52,7 +62,7 @@ VARIABLES = {
     "rh2m_pct": "%, relative humidity at 2 m",
     "wind10m_ms": "m/s, wind speed at 10 m",
     "ssrd_wm2": "W/m2, mean downward solar radiation at the surface over the interval",
-    "precip_mm": "mm, precipitation in the hour (observations only)",
+    "precip_mm": "mm, precipitation in the hour (KNMI observations, SMN WRF forecast)",
     "pm25_ugm3": "ug/m3, PM2.5",
     "pm10_ugm3": "ug/m3, PM10",
     "no2_ugm3": "ug/m3, NO2",

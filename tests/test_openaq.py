@@ -47,3 +47,14 @@ def test_gap_hour_is_missing_and_hours_start_at_half_past(batch):
     assert (no2["status"] == "missing").sum() == 1
     assert (no2["valid_time_utc"].dt.minute == 30).all()  # IST hours = :30 UTC
     assert (df["source"] == "openaq").all() and (df["kind"] == "observation").all()
+
+
+def test_rows_carry_the_location_saved_with_the_station(raw_batch):
+    import json
+
+    raw = raw_batch("openaq")
+    path = next(p for p in raw.glob("*.json") if p.name != "manifest.json")
+    station = json.loads(path.read_text())
+    station["location_id"] = "point"
+    df, _ = openaq.station_to_rows(station)
+    assert set(df["location_id"]) == {"point"}

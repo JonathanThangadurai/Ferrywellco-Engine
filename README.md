@@ -30,6 +30,8 @@ uv run gotime-data fetch ecmwf            # sources: ecmwf cams_eu cams_global e
 uv run gotime-data ingest ecmwf           # every raw batch not ingested yet
 uv run gotime-data read amsterdam --hours 48 --variables t2m_c pm25_ugm3
 uv run gotime-data clean
+uv run gotime-data prepare smn_wrf         # newest 00z/12z SMN WRF run once -> tiled Argentina store (~4 min)
+uv run gotime-data point -34.6037 -58.3816  # one GPS position on demand (Argentina sources; SMN from the store)
 uv run pytest                             # no network; small saved fixtures in tests/fixtures/
 uv run ruff check .
 ```
@@ -163,4 +165,5 @@ Contains ECMWF open data (CC BY 4.0). Generated using Copernicus Atmosphere Moni
 Change Service information (CC BY 4.0). Air quality observations: European Environment Agency. Weather observations:
 KNMI (CC BY 4.0). All data has been modified (cropped, converted, interpolated). Details per source are in `docs/data-sources.md`.
 Test fixtures: see `tests/fixtures/README.md` (the OpenAQ fixture is synthetic). OpenAQ data (internal only):
-CPCB / TNPCB via OpenAQ.
+CPCB / TNPCB via OpenAQ. Argentina point lookup: weather from the Servicio Meteorologico Nacional (SMN-Arg) WRF
+forecast (CC BY 2.5 Argentina); local climate from the ERA5 time series (Copernicus Climate Change Service, CC BY 4.0).

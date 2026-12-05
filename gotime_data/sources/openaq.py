@@ -1,4 +1,4 @@
-"""OpenAQ v3: CPCB/TNPCB station observations around Chennai. INTERNAL USE ONLY.
+"""OpenAQ v3: station observations around Chennai (CPCB/TNPCB) or a looked-up point. INTERNAL USE ONLY.
 
 Used to verify and later bias-correct the Chennai forecast. OpenAQ data never appears in output for
 partners (the read interface leaves it out unless include_internal=True), and it is never committed
@@ -29,21 +29,26 @@ log = logging.getLogger(__name__)
 
 NAME = "openaq"
 API = "https://api.openaq.org/v3"
-LOCATION, CENTRE, RADIUS_M = "chennai", "13.08,80.27", 25000
+LOCATION, RADIUS_KM = "chennai", 25  # default location; a location can set openaq_radius_km
 LOOKBACK_DAYS = 2
 POLLUTANTS = {"pm25": "pm25_ugm3", "pm10": "pm10_ugm3", "no2": "no2_ugm3", "o3": "o3_ugm3"}
 MET = {"temperature", "pressure"}
 GASES = {"no2", "o3"}
 
 
-def fetch(now=None) -> Path:
-    """Save, per active station, the location record and the hourly series of each wanted sensor."""
+def fetch(now=None, location_id: str = LOCATION) -> Path:
+    """Save, per active station near the location, its record and the hourly series of each wanted sensor."""
+    from ..config import locations
+
+    target = locations()[location_id]
+    centre = f"{target['lat']:.4f},{target['lon']:.4f}"
+    radius_m = int(target.get("openaq_radius_km", RADIUS_KM) * 1000)
     fetched = pd.Timestamp(now or now_utc())
     out = batch_dir(NAME, f"{fetched:%Y%m%d%H%M}")
     keys.load_keys()
     start = fetched - timedelta(days=LOOKBACK_DAYS)
     with httpx.Client(timeout=60, headers={"X-API-Key": os.environ["OPENAQ_API_KEY"]}) as http:
-        locs = http.get(f"{API}/locations", params={"coordinates": CENTRE, "radius": RADIUS_M, "limit": 100})
+        locs = http.get(f"{API}/locations", params={"coordinates": centre, "radius": radius_m, "limit": 100})
         locs.raise_for_status()
         for loc in locs.json()["results"]:
             last = (loc.get("datetimeLast") or {}).get("utc") or ""
@@ -63,8 +68,9 @@ def fetch(now=None) -> Path:
                     r.raise_for_status()
                     sensors.append({"sensor": s, "results": r.json()["results"]})
                     time.sleep(1.1)  # free key: 60 requests per minute
-            (out / f"{loc['id']}.json").write_text(json.dumps({"location": loc, "sensors": sensors}))
-    write_manifest(out, {"source": NAME, "fetched_time_utc": fetched})
+            station = {"location_id": location_id, "location": loc, "sensors": sensors}
+            (out / f"{loc['id']}.json").write_text(json.dumps(station))
+    write_manifest(out, {"source": NAME, "fetched_time_utc": fetched, "location": location_id})
     return out
 
 
@@ -94,7 +100,7 @@ def pick_sensor(entries: list[dict], station: str, parameter: str) -> dict | Non
 
 
 def station_to_rows(station: dict) -> tuple[pd.DataFrame, list]:
-    loc = station["location"]
+    loc, location_id = station["location"], station.get("location_id", LOCATION)
     site_id, name = f"openaq:{loc['id']}", loc["name"]
     by_param: dict[str, list] = {}
     for e in station["sensors"]:
@@ -116,7 +122,7 @@ def station_to_rows(station: dict) -> tuple[pd.DataFrame, list]:
             log.warning("OpenAQ %s: %s in %s, skipped", name, param, unit)
             continue
         issue = pd.Series(values.index + pd.Timedelta(hours=1), index=values.index)  # end of the hour
-        frames.append(rows(LOCATION, var, values, "ok", NAME, "observation", issue, site_id, method))
+        frames.append(rows(location_id, var, values, "ok", NAME, "observation", issue, site_id, method))
     coords = loc.get("coordinates") or {}
     site = [site_id, name, coords.get("latitude"), coords.get("longitude"), None, NAME]
     return (pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()), site

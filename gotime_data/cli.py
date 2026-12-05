@@ -1,10 +1,12 @@
-"""Command line: gotime-data check | fetch <source> | ingest <source> | clean | read
+"""Command line: gotime-data check | fetch <source> | ingest <source> | clean | read | prepare | point
 
 check            one small request per source, OK / FAILED and why (no keys printed)
 fetch <source>   download the newest data into raw/<source>/<batch>/
 ingest <source>  turn every raw batch not yet ingested into rows in the stored table
 clean            retention: raw > 2 days deleted, live > 10 days moved to the archive
 read             print hourly rows for a location (for a quick look)
+prepare smn_wrf  download the newest 00z/12z SMN WRF run once and write the tiled Argentina store
+point LAT LON    weather, air quality and local climate for one GPS position now (SMN: prepared store)
 """
 
 import argparse
@@ -49,6 +51,17 @@ def main(argv: list[str] | None = None) -> int:
     rd.add_argument("--hours", type=int, default=48, help="hours from now (default 48)")
     rd.add_argument("--variables", nargs="*")
     rd.add_argument("--kind", default="forecast")
+    pr = sub.add_parser("prepare")
+    pr.add_argument("source", choices=["smn_wrf"])
+    pr.add_argument("--run", help="run time YYYYMMDDHH (00 or 12 UTC; default: newest complete run)")
+    pt = sub.add_parser("point")
+    pt.add_argument("lat", type=float)
+    pt.add_argument("lon", type=float)
+    pt.add_argument("--hours", type=int, default=72, help="hours from now (default 72; SMN WRF reaches 72)")
+    pt.add_argument("--tz", help="IANA time zone (default: Argentina inside Argentina, else UTC)")
+    pt.add_argument("--csv", help="also write the hourly table to this CSV file")
+    pt.add_argument("--no-openaq", action="store_true", help="skip measured air (OpenAQ, internal)")
+    pt.add_argument("--no-climate", action="store_true", help="skip the ERA5 local climate")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
@@ -71,7 +84,44 @@ def main(argv: list[str] | None = None) -> int:
         df = get_hourly(args.location, start, start + timedelta(hours=args.hours), args.variables, args.kind)
         with pd.option_context("display.max_rows", 200, "display.width", 200):
             print(df)
+    elif args.command == "prepare":
+        from .sources import smn_wrf
+
+        run = pd.to_datetime(args.run, format="%Y%m%d%H", utc=True) if args.run else None
+        print(smn_wrf.prepare(run))
+    elif args.command == "point":
+        print_point(args)
     return 0
+
+
+def print_point(args) -> None:
+    """Run a point lookup and print it in sections: sources, grid points, climate, daily air, hours."""
+    from .point import lookup
+
+    result = lookup(
+        args.lat, args.lon, args.hours, args.tz, openaq=not args.no_openaq, local_climate=not args.no_climate
+    )
+    print(f"\nPoint {result.lat}, {result.lon}  (time zone {result.tz})\n\nSources")
+    for name, state in result.sources.items():
+        print(f"  {name:<12} {state}")
+    if not result.sites.empty:
+        print("\nGrid points and stations used")
+        print(result.sites[["source", "site_id", "lat", "lon", "name"]].to_string(index=False))
+    if result.climate:
+        c = result.climate
+        print(f"\nLocal climate (ERA5 {c['first_year']}-{c['last_year']}, {c['season']}, daily mean T)")
+        print(f"  p75 {c['p75_c']} C   p90 {c['p90_c']} C   p99 {c['p99_c']} C   ({c['n_days']} days)")
+    if not result.daily.empty:
+        print("\nDaily air (WHO averaging periods, ug/m3)")
+        print(result.daily.to_string())
+    table = result.table()
+    with pd.option_context("display.max_rows", 200, "display.width", 200):
+        print("\nHourly forecast\n", table if not table.empty else "  no forecast rows")
+    if not result.observed.empty:
+        print(f"\nMeasured air (OpenAQ, INTERNAL ONLY): {result.observed['site_id'].nunique()} station(s)")
+    if args.csv:
+        table.to_csv(args.csv)
+        print(f"\nHourly table written to {args.csv}")
 
 
 if __name__ == "__main__":

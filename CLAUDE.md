@@ -59,6 +59,13 @@ Target server: Hetzner VPS, 4 GB RAM, 40 GB disk.
 - `climatology/`: frozen KNMI daily TG 2006 to 2026-11-10, cannot be downloaded again. Read-only.
 - Test days: 25-hour day 2026-10-25 and 23-hour day 2027-03-28 (Europe/Amsterdam).
 
+- Argentina point lookup (`gotime_data/point.py`, `gotime-data point LAT LON`): SMN WRF 4 km (main weather, no key)
+  read from a store made by `gotime-data prepare smn_wrf` (00z/12z, Argentina crop, 64x64 tiles, newest + 1 spare;
+  not prepared / stale > 24 h / outside -> ECMWF fallback). Never range reads: SMN stores each field as one chunk
+  (1.8 GB per lookup). ECMWF fallback, CAMS global air, OpenAQ (internal), ERA5 time-series percentiles (warm
+  season Nov-Mar in the south). SMN PP is per hour despite its long_name; HR2 can exceed 100 % (capped on read).
+  Live facts: docs/data-sources.md section 11. No pollen for Argentina (not assessed).
+
 ## Stage status
 
 - [x] Stage A: facts and design (skeleton, data-sources, pipeline design, open questions). Approved 2026-11-17.
@@ -74,3 +81,6 @@ Target server: Hetzner VPS, 4 GB RAM, 40 GB disk.
   checks), CI + nightly/weekly source checks, golden/property/e2e tests, docs. Merged (PR #1).
 - GitHub Actions secrets: KNMI_API_KEY, KNMI_EDR_API_KEY, COPERNICUS_KEY, OPENAQ_API_KEY; variables: ADS_URL, CDS_URL.
   Heartbeats: HC_PING_INGEST/PRECOMPUTE/MONITOR (env; never log or commit).
+- [ ] Argentina point lookup: branch `argentina-point-lookup`, verified live 5 Dec 2026 (SMN prepared store,
+  CAMS global, OpenAQ, ERA5; Buenos Aires, Cordoba, Mendoza, Amsterdam fallback). PR open, awaiting review.
+  Scheduler job for `prepare smn_wrf` comes when there is a server.

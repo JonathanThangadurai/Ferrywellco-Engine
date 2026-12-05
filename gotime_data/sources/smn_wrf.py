@@ -1,0 +1,260 @@
+"""SMN WRF: the Argentine weather service's 4 km forecast over southern South America (no key).
+
+Public bucket smn-ar-wrf (AWS us-west-2). Runs 00/06/12/18 UTC (we use 00 and 12), one NetCDF file per
+forecast hour, 0-72 h, on a Lambert conformal grid of 1249 x 999 points with 2-D lat/lon arrays. T2 and
+magViento10 are debiased by SMN against surface stations. Licence: CC BY 2.5 Argentina.
+Layout, variables and live findings: docs/data-sources.md section 11.
+
+Why a prepared store: SMN keeps every variable as ONE compressed chunk covering the whole grid, so even
+a single grid point needs the whole field (measured 5 Dec 2026: a 72 h lookup by range reads read
+1.8 GB). So we download each run once and rewrite it in small tiles:
+
+prepare()      download the 73 hourly files one at a time (each raw file deleted right after it is
+               cropped), keep our five variables, crop to mainland Argentina and write one NetCDF per
+               run with 64 x 64 point tiles holding all 73 hours. Keeps the newest run plus one spare.
+read_point()   rows for one location from the newest prepared run: reads one tile per variable.
+               No prepared run, or one older than MAX_AGE, raises NotPrepared / Stale so the caller
+               can fall back to ECMWF.
+
+Stored values are SMN's raw values. On read: T2, HR2 and magViento10 are instant values at the file
+time; HR2 above 100 % is capped and the row's method says so. PP is the sum over the hour ending at
+the file time (its long_name says "Accumulated", but the values are per hour), and ACSWDNB is
+accumulated since the run start; both are stored at the START of their hour, as for KNMI and ERA5.
+"""
+
+import logging
+import os
+import shutil
+from pathlib import Path
+
+import h5py
+import httpx
+import numpy as np
+import pandas as pd
+
+from .. import convert, grid
+from ..config import raw_dir
+from ..schema import SITE_COLUMNS, Batch
+from ._common import cycle_rows, now_utc, rows, utc
+from .ecmwf import get_with_retry
+
+log = logging.getLogger(__name__)
+
+NAME = "smn_wrf"
+BASE_URL = "https://smn-ar-wrf.s3.us-west-2.amazonaws.com"
+MAX_LEAD = 72
+RUN_HOURS = (0, 12)
+VARIABLES = ["T2", "HR2", "magViento10", "PP", "ACSWDNB"]
+CROP = (-55.1, -21.7, -73.6, -53.6)  # mainland Argentina: lat_min, lat_max, lon_min, lon_max
+TILE = 64  # points per tile side; one tile holds all 73 hours
+KEEP_RUNS = 2  # newest run plus one spare
+MAX_AGE = pd.Timedelta(hours=24)  # from the run (issue) time
+# Grid spacing is 4 km, so the nearest point of a location inside the crop is at most ~3 km away.
+MAX_CELL_DISTANCE_KM = 5.0
+ATTRIBUTION = "Servicio Meteorologico Nacional (SMN-Arg), WRF deterministic forecast, CC BY 2.5 AR"
+
+
+class OutsideDomain(ValueError):
+    """The location is not covered by the prepared SMN WRF crop."""
+
+
+class NotPrepared(RuntimeError):
+    """No prepared SMN WRF run exists (run `gotime-data prepare smn_wrf`)."""
+
+
+class Stale(RuntimeError):
+    """The newest prepared SMN WRF run is older than MAX_AGE."""
+
+
+def file_path(run: pd.Timestamp, lead: int) -> str:
+    """Path of one hourly file below the bucket root."""
+    return f"/DATA/WRF/DET/{run:%Y/%m/%d/%H}/WRFDETAR_01H_{run:%Y%m%d}_{run:%H}_{lead:03d}.nc"
+
+
+def store_dir() -> Path:
+    """Local folder of the prepared runs: <root>/prepared/smn_wrf/."""
+    return raw_dir().parent / "prepared" / NAME
+
+
+def store_path(run: pd.Timestamp) -> Path:
+    return store_dir() / f"{run:%Y%m%d%H}.nc"
+
+
+def latest_run(http: httpx.Client, now=None) -> pd.Timestamp:
+    """Newest 00z or 12z run whose last hourly file is in the bucket (look back 48 h)."""
+    base = pd.Timestamp(now or now_utc()).floor("12h")
+    for k in range(5):
+        run = base - pd.Timedelta(hours=12 * k)
+        if http.head(BASE_URL + file_path(run, MAX_LEAD)).status_code == 200:
+            return run
+    raise RuntimeError("no complete 00z or 12z SMN WRF run found in the last 48 h")
+
+
+def crop_slices(lat2d: np.ndarray, lon2d: np.ndarray) -> tuple[slice, slice]:
+    """Index box (y, x) around every grid point inside CROP (the grid is not aligned with lat/lon)."""
+    lat_min, lat_max, lon_min, lon_max = CROP
+    inside = (lat2d >= lat_min) & (lat2d <= lat_max) & (lon2d >= lon_min) & (lon2d <= lon_max)
+    if not inside.any():
+        raise RuntimeError("no SMN WRF grid point inside the Argentina crop")
+    ys, xs = np.where(inside.any(axis=1))[0], np.where(inside.any(axis=0))[0]
+    return slice(int(ys[0]), int(ys[-1]) + 1), slice(int(xs[0]), int(xs[-1]) + 1)
+
+
+def download(http: httpx.Client, run: pd.Timestamp, lead: int, target: Path) -> int:
+    """Download one hourly file to target. Returns its size in bytes."""
+    r = get_with_retry(http, BASE_URL + file_path(run, lead))
+    target.write_bytes(r.content)
+    return len(r.content)
+
+
+def prepare(run: pd.Timestamp | None = None, now=None, max_lead: int = MAX_LEAD) -> Path:
+    """Download one run once and write the tiled Argentina store. Returns the store file.
+
+    Memory: one raw file is open at a time; the final file is assembled one variable at a time
+    (about 150 MB for 73 hours of the crop). A file that cannot be downloaded leaves its hour
+    missing (NaN, recorded in the attrs); the run is still written.
+    """
+    work = raw_dir() / NAME
+    with httpx.Client(timeout=300, follow_redirects=True) as http:
+        run = utc(run) if run is not None else latest_run(http, now)
+        work = work / f"{run:%Y%m%d%H}"
+        work.mkdir(parents=True, exist_ok=True)
+        leads, missing, downloaded = list(range(max_lead + 1)), [], 0
+        ys = xs = lat = lon = None
+        for lead in leads:
+            raw = work / f"{lead:03d}.nc"
+            try:
+                downloaded += download(http, run, lead, raw)
+            except (httpx.HTTPError, OSError) as exc:
+                log.error("SMN WRF %s lead %d missing: %s", run, lead, exc)
+                missing.append(lead)
+                continue
+            try:
+                with h5py.File(raw, "r") as f:
+                    if ys is None:  # lat/lon are the same in every file: read them once per run
+                        ys, xs = crop_slices(f["lat"][:], f["lon"][:])
+                        lat, lon = f["lat"][ys, xs], f["lon"][ys, xs]
+                    np.savez(work / f"{lead:03d}.npz", **{v: f[v][0, ys, xs] for v in VARIABLES})
+            finally:
+                raw.unlink()  # never keep the 30+ MB raw file
+            log.info("SMN WRF %s lead %d prepared", run, lead)
+    if ys is None:
+        shutil.rmtree(work)
+        raise RuntimeError(f"SMN WRF {run}: no hourly file could be downloaded")
+    target = write_store(work, run, leads, missing, ys, xs, lat, lon, downloaded)
+    shutil.rmtree(work)
+    store_mb = target.stat().st_size / 1e6
+    log.info("SMN WRF %s: %.1f MB downloaded, store %.1f MB", run, downloaded / 1e6, store_mb)
+    remove_old_runs()
+    return target
+
+
+def write_store(work, run, leads, missing, ys, xs, lat, lon, downloaded) -> Path:
+    """Assemble the per-hour crops into one tiled NetCDF, one variable at a time."""
+    target = store_path(run)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_suffix(".nc.partial")
+    ny, nx = lat.shape
+    tile = (len(leads), min(TILE, ny), min(TILE, nx))
+    with h5py.File(partial, "w") as out:
+        out.attrs.update(
+            {
+                "source": NAME,
+                "run": run.isoformat(),
+                "prepared_utc": pd.Timestamp(now_utc()).isoformat(),
+                "y0": ys.start,
+                "x0": xs.start,
+                "missing_leads": np.asarray(missing, dtype="int32"),
+                "bytes_downloaded": downloaded,
+                "attribution": ATTRIBUTION,
+            }
+        )
+        out["lead"] = np.asarray(leads, dtype="int32")
+        for name, values in (("lat", lat), ("lon", lon)):
+            out.create_dataset(name, data=values, chunks=tile[1:], compression="gzip", compression_opts=4)
+        for var in VARIABLES:
+            data = np.full((len(leads), ny, nx), np.nan, dtype="float32")
+            for k, lead in enumerate(leads):
+                part = work / f"{lead:03d}.npz"
+                if part.exists():
+                    with np.load(part) as z:
+                        data[k] = z[var]
+            out.create_dataset(var, data=data, chunks=tile, compression="gzip", compression_opts=4)
+            del data
+    os.replace(partial, target)  # a half-written run is never visible
+    return target
+
+
+def prepared_runs() -> list[Path]:
+    """Prepared run files, oldest first (names are YYYYMMDDHH)."""
+    return sorted(store_dir().glob("[0-9]" * 10 + ".nc"))
+
+
+def remove_old_runs() -> None:
+    for path in prepared_runs()[:-KEEP_RUNS]:
+        path.unlink()
+        log.info("SMN WRF: removed old prepared run %s", path.name)
+
+
+def newest_store(now=None) -> tuple[Path, pd.Timestamp]:
+    """The newest prepared run, or NotPrepared / Stale."""
+    runs = prepared_runs()
+    if not runs:
+        raise NotPrepared("not prepared: run `gotime-data prepare smn_wrf`")
+    path = runs[-1]
+    run = utc(pd.to_datetime(path.stem, format="%Y%m%d%H"))
+    age = utc(now or now_utc()) - run
+    if age > MAX_AGE:
+        hours = age.total_seconds() / 3600
+        raise Stale(f"stale: newest prepared run {run:%Y-%m-%d %H}z is {hours:.0f} h old")
+    return path, run
+
+
+def nearest_point(lat2d, lon2d, lat: float, lon: float) -> tuple[int, int, float]:
+    """(y index, x index, distance in km) of the grid point nearest to lat/lon."""
+    dist = grid.distance_km(lat, lon, np.asarray(lat2d), np.asarray(lon2d))
+    i, j = np.unravel_index(int(np.nanargmin(dist)), dist.shape)
+    return int(i), int(j), float(dist[i, j])
+
+
+def read_point(loc_id: str, loc: dict, now=None) -> Batch:
+    """Canonical rows at the grid point nearest to the location, from the newest prepared run."""
+    path, run = newest_store(now)
+    with h5py.File(path, "r") as f:
+        i, j, dist = nearest_point(f["lat"][:], f["lon"][:], loc["lat"], loc["lon"])
+        if dist > MAX_CELL_DISTANCE_KM:
+            raise OutsideDomain(f"outside the domain (nearest SMN WRF point {dist:.0f} km away)")
+        leads = f["lead"][:]
+        values = {v: f[v][:, i, j].astype("float64") for v in VARIABLES}
+        plat, plon = float(f["lat"][i, j]), float(f["lon"][i, j])
+        missing = [int(x) for x in f.attrs["missing_leads"]]
+    index = pd.DatetimeIndex([run + pd.Timedelta(hours=int(h)) for h in leads])
+    series = {v: pd.Series(values[v], index=index) for v in VARIABLES}
+    site_id = f"grid:{NAME}:{loc_id}"
+    note = f"nearest grid point to {loc['lat']}, {loc['lon']} ({dist:.2f} km)"
+    sites = [[site_id, note, plat, plon, "grid", NAME]]
+    hourly = pd.concat(point_frames(loc_id, series, run, site_id), ignore_index=True)
+    manifest = {"publish_time_utc": None, "fetched_time_utc": None, "missing_steps": missing}
+    return Batch(hourly, pd.DataFrame(sites, columns=SITE_COLUMNS), cycle_rows(hourly, manifest))
+
+
+def point_frames(loc_id: str, series: dict[str, pd.Series], run, site_id: str) -> list[pd.DataFrame]:
+    """Canonical rows from the raw SMN series at one point (index = file valid time)."""
+    frames = [
+        rows(loc_id, "t2m_c", series["T2"], "ok", NAME, "forecast", run, site_id),
+        rows(loc_id, "wind10m_ms", series["magViento10"], "ok", NAME, "forecast", run, site_id),
+    ]
+    hr = series["HR2"]
+    capped = np.where(hr > 100, "capped at 100 % (SMN value above 100 %)", None)
+    rh = rows(loc_id, "rh2m_pct", hr.clip(upper=100), "ok", NAME, "forecast", run, site_id)
+    rh["method"] = capped
+    frames.append(rh)
+    hour = pd.Timedelta(hours=1)
+    pp = series["PP"].iloc[1:]  # lead 0 has no hour behind it
+    pp.index = pp.index - hour
+    frames.append(rows(loc_id, "precip_mm", pp, "ok", NAME, "forecast", run, site_id))
+    sw = convert.deaccumulate(series["ACSWDNB"]).iloc[1:]
+    sw.index = sw.index - hour
+    method = "hourly mean of ACSWDNB"
+    frames.append(rows(loc_id, "ssrd_wm2", sw, "ok", NAME, "forecast", run, site_id, method))
+    return frames

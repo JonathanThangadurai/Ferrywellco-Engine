@@ -53,6 +53,17 @@ def check_ecmwf_aws() -> str:
     raise RuntimeError("no 00z index in the last 3 days")
 
 
+def check_smn_wrf() -> str:
+    """Newest complete SMN WRF run in the public bucket (no key); reports the file size."""
+    from .sources import smn_wrf
+
+    with httpx.Client(timeout=TIMEOUT) as http:
+        run = smn_wrf.latest_run(http)
+        r = http.head(smn_wrf.BASE_URL + smn_wrf.file_path(run, 0))
+        r.raise_for_status()
+    return f"run {run:%Y-%m-%d %H}z complete, hourly file {int(r.headers['content-length']) / 1e6:.0f} MB"
+
+
 CDS_MAX_WAIT_S = 180
 
 
@@ -226,6 +237,7 @@ CHECKS = [
     ("KNMI Open Data API", check_knmi_open_data),
     ("Luchtmeetnet (fallback)", check_luchtmeetnet),
     ("OpenAQ (Chennai, internal only)", check_openaq),
+    ("SMN WRF (Argentina, AWS)", check_smn_wrf),
 ]
 
 
