@@ -32,8 +32,9 @@ import httpx
 import numpy as np
 import pandas as pd
 
-from .. import convert, grid
+from .. import convert, grid, prepared
 from ..config import raw_dir
+from ..prepared import NotPrepared, OutsideDomain, Stale  # noqa: F401 (re-exported)
 from ..schema import SITE_COLUMNS, Batch
 from ._common import cycle_rows, now_utc, rows, utc
 from .ecmwf import get_with_retry
@@ -47,23 +48,10 @@ RUN_HOURS = (0, 12)
 VARIABLES = ["T2", "HR2", "magViento10", "PP", "ACSWDNB"]
 CROP = (-55.1, -21.7, -73.6, -53.6)  # mainland Argentina: lat_min, lat_max, lon_min, lon_max
 TILE = 64  # points per tile side; one tile holds all 73 hours
-KEEP_RUNS = 2  # newest run plus one spare
 MAX_AGE = pd.Timedelta(hours=24)  # from the run (issue) time
 # Grid spacing is 4 km, so the nearest point of a location inside the crop is at most ~3 km away.
 MAX_CELL_DISTANCE_KM = 5.0
 ATTRIBUTION = "Servicio Meteorologico Nacional (SMN-Arg), WRF deterministic forecast, CC BY 2.5 AR"
-
-
-class OutsideDomain(ValueError):
-    """The location is not covered by the prepared SMN WRF crop."""
-
-
-class NotPrepared(RuntimeError):
-    """No prepared SMN WRF run exists (run `gotime-data prepare smn_wrf`)."""
-
-
-class Stale(RuntimeError):
-    """The newest prepared SMN WRF run is older than MAX_AGE."""
 
 
 def file_path(run: pd.Timestamp, lead: int) -> str:
@@ -71,13 +59,9 @@ def file_path(run: pd.Timestamp, lead: int) -> str:
     return f"/DATA/WRF/DET/{run:%Y/%m/%d/%H}/WRFDETAR_01H_{run:%Y%m%d}_{run:%H}_{lead:03d}.nc"
 
 
-def store_dir() -> Path:
-    """Local folder of the prepared runs: <root>/prepared/smn_wrf/."""
-    return raw_dir().parent / "prepared" / NAME
-
-
 def store_path(run: pd.Timestamp) -> Path:
-    return store_dir() / f"{run:%Y%m%d%H}.nc"
+    """<root>/prepared/smn_wrf/YYYYMMDDHH.nc"""
+    return prepared.store_dir(NAME) / f"{run:%Y%m%d%H}.nc"
 
 
 def latest_run(http: httpx.Client, now=None) -> pd.Timestamp:
@@ -145,7 +129,7 @@ def prepare(run: pd.Timestamp | None = None, now=None, max_lead: int = MAX_LEAD)
     shutil.rmtree(work)
     store_mb = target.stat().st_size / 1e6
     log.info("SMN WRF %s: %.1f MB downloaded, store %.1f MB", run, downloaded / 1e6, store_mb)
-    remove_old_runs()
+    prepared.remove_old(NAME)
     return target
 
 
@@ -185,31 +169,6 @@ def write_store(work, run, leads, missing, ys, xs, lat, lon, downloaded) -> Path
     return target
 
 
-def prepared_runs() -> list[Path]:
-    """Prepared run files, oldest first (names are YYYYMMDDHH)."""
-    return sorted(store_dir().glob("[0-9]" * 10 + ".nc"))
-
-
-def remove_old_runs() -> None:
-    for path in prepared_runs()[:-KEEP_RUNS]:
-        path.unlink()
-        log.info("SMN WRF: removed old prepared run %s", path.name)
-
-
-def newest_store(now=None) -> tuple[Path, pd.Timestamp]:
-    """The newest prepared run, or NotPrepared / Stale."""
-    runs = prepared_runs()
-    if not runs:
-        raise NotPrepared("not prepared: run `gotime-data prepare smn_wrf`")
-    path = runs[-1]
-    run = utc(pd.to_datetime(path.stem, format="%Y%m%d%H"))
-    age = utc(now or now_utc()) - run
-    if age > MAX_AGE:
-        hours = age.total_seconds() / 3600
-        raise Stale(f"stale: newest prepared run {run:%Y-%m-%d %H}z is {hours:.0f} h old")
-    return path, run
-
-
 def nearest_point(lat2d, lon2d, lat: float, lon: float) -> tuple[int, int, float]:
     """(y index, x index, distance in km) of the grid point nearest to lat/lon."""
     dist = grid.distance_km(lat, lon, np.asarray(lat2d), np.asarray(lon2d))
@@ -219,7 +178,7 @@ def nearest_point(lat2d, lon2d, lat: float, lon: float) -> tuple[int, int, float
 
 def read_point(loc_id: str, loc: dict, now=None) -> Batch:
     """Canonical rows at the grid point nearest to the location, from the newest prepared run."""
-    path, run = newest_store(now)
+    path, run = prepared.newest(NAME, MAX_AGE, now)
     with h5py.File(path, "r") as f:
         i, j, dist = nearest_point(f["lat"][:], f["lon"][:], loc["lat"], loc["lon"])
         if dist > MAX_CELL_DISTANCE_KM:

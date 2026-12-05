@@ -32,3 +32,28 @@ def test_kelvin_series_from_a_timeseries_file():
 
 def test_years_are_complete_calendar_years():
     assert climate.years(pd.Timestamp("2026-12-05")) == (2006, 2025)
+
+
+def test_cell_of_rounds_to_the_era5_grid():
+    assert climate.cell_of(-34.6037, -58.3816) == (-34.5, -58.5)  # the cell the live file reported
+
+
+def test_percentiles_are_cached_per_era5_cell(tmp_path, monkeypatch):
+    """First lookup requests ERA5 and stores the result; a second point in the same cell reads the cache."""
+    index = pd.date_range("2006-01-01", "2025-12-31 23:00", freq="h")
+    ds = xr.Dataset(
+        {"t2m": ("valid_time", np.full(len(index), 298.15, dtype="float32"))},
+        coords={"valid_time": index, "latitude": -34.5, "longitude": -58.5},
+    )
+    calls = []
+    monkeypatch.setattr(climate, "fetch", lambda *a, **k: calls.append(a) or tmp_path / "x.nc")
+    monkeypatch.setattr(climate, "open_download", lambda path: ds)
+    cache, tz = tmp_path / "cache", "America/Argentina/Buenos_Aires"
+    first = climate.lookup(-34.6037, -58.3816, tz, tmp_path, cache=cache)
+    assert first["cache"] == "stored" and (cache / "-34.50_-58.50.json").exists()
+    assert (first["first_year"], first["last_year"]) == (2006, 2025)
+    second = climate.lookup(-34.55, -58.45, tz, tmp_path, cache=cache)  # same 0.25 deg cell
+    assert second["cache"] == "hit" and second["p90_c"] == first["p90_c"] == 25.0
+    assert len(calls) == 1
+    climate.lookup(-34.6037, -58.3816, "UTC", tmp_path, cache=cache)  # other time zone: computed again
+    assert len(calls) == 2

@@ -6,6 +6,7 @@ ingest <source>  turn every raw batch not yet ingested into rows in the stored t
 clean            retention: raw > 2 days deleted, live > 10 days moved to the archive
 read             print hourly rows for a location (for a quick look)
 prepare smn_wrf  download the newest 00z/12z SMN WRF run once and write the tiled Argentina store
+prepare cams_global  the newest CAMS global run for the Argentina box (+ CAMS land-sea mask, once)
 point LAT LON    weather, air quality and local climate for one GPS position now (SMN: prepared store)
 """
 
@@ -52,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     rd.add_argument("--variables", nargs="*")
     rd.add_argument("--kind", default="forecast")
     pr = sub.add_parser("prepare")
-    pr.add_argument("source", choices=["smn_wrf"])
+    pr.add_argument("source", choices=["smn_wrf", "cams_global"])
     pr.add_argument("--run", help="run time YYYYMMDDHH (00 or 12 UTC; default: newest complete run)")
     pt = sub.add_parser("point")
     pt.add_argument("lat", type=float)
@@ -85,10 +86,10 @@ def main(argv: list[str] | None = None) -> int:
         with pd.option_context("display.max_rows", 200, "display.width", 200):
             print(df)
     elif args.command == "prepare":
-        from .sources import smn_wrf
+        from .sources import cams_global, smn_wrf
 
         run = pd.to_datetime(args.run, format="%Y%m%d%H", utc=True) if args.run else None
-        print(smn_wrf.prepare(run))
+        print({"smn_wrf": smn_wrf, "cams_global": cams_global}[args.source].prepare(run))
     elif args.command == "point":
         print_point(args)
     return 0

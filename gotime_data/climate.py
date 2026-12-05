@@ -7,8 +7,15 @@ From YEARS complete years we take the daily mean temperature (local calendar day
 season and report its 75th, 90th and 99th percentiles.
 
 Warm season follows the hemisphere: May-September in the north, November-March in the south.
+
+Cache: the percentiles of each ERA5 0.25 deg cell are kept permanently in
+<root>/static/era5_climate/<lat>_<lon>.json (keyed by the cell the ERA5 file reports, with the years and
+time zone used), so later lookups in the same cell need no CDS request. The cell of a point is predicted
+by rounding to 0.25 deg; a point exactly halfway between two cells may miss the cache (it is then
+fetched again, which is only slower).
 """
 
+import json
 import logging
 from pathlib import Path
 
@@ -16,6 +23,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from .config import raw_dir
 from .convert import kelvin_to_celsius
 from .sources._common import ads_retrieve, now_utc
 from .sources.era5 import open_download
@@ -84,12 +92,41 @@ def warm_season_percentiles(hourly_c: pd.Series, lat: float, tz: str) -> dict:
     }
 
 
-def lookup(lat: float, lon: float, tz: str, workdir: Path, now=None) -> dict:
-    """Warm-season percentiles for the point, plus the ERA5 cell they come from."""
+def cache_dir() -> Path:
+    """<root>/static/era5_climate/ (resolve it before a point lookup switches to a temporary root)."""
+    return raw_dir().parent / "static" / "era5_climate"
+
+
+def cell_of(lat: float, lon: float) -> tuple[float, float]:
+    """The ERA5 0.25 deg cell centre nearest to the point."""
+    return round(lat * 4) / 4, round(lon * 4) / 4
+
+
+def cache_file(cache: Path, cell_lat: float, cell_lon: float) -> Path:
+    return cache / f"{cell_lat:.2f}_{cell_lon:.2f}.json"
+
+
+def lookup(lat: float, lon: float, tz: str, workdir: Path, now=None, cache: Path | None = None) -> dict:
+    """Warm-season percentiles for the point, plus the ERA5 cell they come from.
+
+    With `cache`, a stored result for the point's cell (same time zone) is returned without a request,
+    and a new result is stored. `cache` in the result says "hit" or "stored".
+    """
+    if cache is not None:
+        path = cache_file(cache, *cell_of(lat, lon))
+        if path.exists():
+            out = json.loads(path.read_text())
+            if out.get("tz") == tz:
+                return out | {"cache": "hit"}
     ds = open_download(fetch(lat, lon, workdir / "era5_timeseries.nc", now))
     out = warm_season_percentiles(hourly_t2m_c(ds), lat, tz)
     for name in ("latitude", "longitude"):
         if name in ds:
             out[f"era5_cell_{name[:3]}"] = round(float(np.asarray(ds[name].values).ravel()[0]), 2)
-    out["source"] = "era5"
+    out |= {"source": "era5", "tz": tz, "computed_utc": now_utc().isoformat(timespec="seconds")}
+    if cache is not None and "era5_cell_lat" in out:
+        path = cache_file(cache, out["era5_cell_lat"], out["era5_cell_lon"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(out, indent=1))
+        out = out | {"cache": "stored"}
     return out

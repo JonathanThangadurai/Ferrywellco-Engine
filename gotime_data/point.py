@@ -2,8 +2,11 @@
 
 Nothing is stored: every download goes to a temporary folder that is deleted afterwards. The sources
 run through the same connectors as the scheduled pipeline, for one ad hoc location called "point".
-The one exception is SMN WRF, which is read from a store prepared beforehand once per run
-(`gotime-data prepare smn_wrf`); not prepared, stale or outside the domain -> ECMWF takes over.
+Exceptions, kept under the storage root so a lookup takes about a second:
+  SMN WRF and CAMS global are read from stores prepared once per run (`gotime-data prepare smn_wrf`,
+  `gotime-data prepare cams_global`). Not prepared, stale or outside the area -> SMN: ECMWF takes over;
+  CAMS: a live request for the point (slow, minutes in the ADS queue).
+  ERA5 percentiles are cached per 0.25 deg cell after the first request (climate.py).
 
 Sources for Argentina (docs/data-sources.md section 11):
   weather        SMN WRF, 4 km, hourly, 0-72 h (T and wind debiased by SMN)   fallback: ECMWF IFS 0.1 deg
@@ -25,7 +28,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from . import climate
+from . import climate, prepared
 from .config import only_location
 from .read import max_8h_mean, mean_24h
 from .schema import SITE_COLUMNS, empty_hourly, normalise, validate
@@ -131,7 +134,7 @@ def lookup(
     def attempt(name: str, job) -> bool:
         try:
             batch = job()
-        except (smn_wrf.NotPrepared, smn_wrf.Stale, smn_wrf.OutsideDomain) as exc:  # expected: say why
+        except (prepared.NotPrepared, prepared.Stale, prepared.OutsideDomain) as exc:  # expected: say why
             log.info("point lookup: %s: %s", name, exc)
             status[name] = str(exc)
             return False
@@ -147,22 +150,27 @@ def lookup(
         site_frames.append(batch.sites)
         return True
 
-    # SMN WRF reads the prepared store under the real storage root (`gotime-data prepare smn_wrf`),
-    # so it runs before the temporary root is set.
+    # The prepared stores (`gotime-data prepare smn_wrf|cams_global`) and the ERA5 climate cache live under
+    # the real storage root, so they are read before the temporary root is set.
     smn_ok = attempt("smn_wrf", lambda: smn_wrf.read_point(POINT_ID, loc, now))
+    cams_ok = attempt("cams_global", lambda: cams_global.read_point(POINT_ID, loc, now))
+    if not cams_ok:  # say why the store was not used; the live request below sets cams_global
+        status["cams_global_store"] = status.pop("cams_global")
+    era5_cache = climate.cache_dir()
     with tempfile.TemporaryDirectory(prefix="gotime-point-") as tmp:
         with temporary_storage(Path(tmp)), only_location(POINT_ID, loc):
             if smn_ok:
                 status["ecmwf_ifs"] = "skipped: SMN WRF answered (ECMWF is the fallback)"
             else:
                 attempt("ecmwf_ifs", lambda: ecmwf.to_points(ecmwf.fetch(now)))
-            attempt("cams_global", lambda: cams_global.to_points(cams_global.fetch(now, [POINT_ID])))
+            if not cams_ok:  # live request for the point, as before the store existed
+                attempt("cams_global", lambda: cams_global.to_points(cams_global.fetch(now, [POINT_ID])))
             if openaq:
                 attempt("openaq", lambda: openaq_source.to_points(openaq_source.fetch(now, POINT_ID)))
             if local_climate:
                 try:
-                    clim = climate.lookup(lat, lon, tz, Path(tmp), now)
-                    status["era5"] = "ok"
+                    clim = climate.lookup(lat, lon, tz, Path(tmp), now, cache=era5_cache)
+                    status["era5"] = f"ok (cache {clim['cache']})"
                 except Exception as exc:
                     log.warning("point lookup: ERA5 climate failed: %s", exc)
                     status["era5"] = f"failed: {type(exc).__name__}: {exc}"[:300]

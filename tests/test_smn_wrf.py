@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 
+from gotime_data import prepared
 from gotime_data.config import only_location
 from gotime_data.point import ad_hoc_location
 from gotime_data.schema import validate
@@ -160,4 +161,4 @@ def test_keeps_the_newest_run_plus_one_spare(storage, bucket):
     for run in runs:
         add_run(run)
         prepare(run)
-    assert [p.stem for p in smn_wrf.prepared_runs()] == [f"{r:%Y%m%d%H}" for r in runs[1:]]
+    assert [p.stem for p in prepared.runs("smn_wrf")] == [f"{r:%Y%m%d%H}" for r in runs[1:]]
