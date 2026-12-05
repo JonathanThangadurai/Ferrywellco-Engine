@@ -11,6 +11,7 @@ freshness_h:
   ecmwf_ifs: {ok: 16, degraded: 30}
   cams_eu: {ok: 36, degraded: 60}
   cams_global: {ok: 24, degraded: 48}
+  smn_wrf: {ok: 18, degraded: 24}     # /v1/conditions; the prepared store counts as unavailable after 24 h
   default: {ok: 24, degraded: 48}
 
 # Shown in every guidance response for the sources used.
@@ -18,6 +19,8 @@ attribution:
   ecmwf_ifs: "Contains modified ECMWF open data (CC BY 4.0)"
   cams_eu: "Generated using modified Copernicus Atmosphere Monitoring Service information (CC BY 4.0)"
   cams_global: "Generated using modified Copernicus Atmosphere Monitoring Service information (CC BY 4.0)"
+  smn_wrf: "Servicio Meteorologico Nacional (SMN-Arg), WRF deterministic forecast, modified (CC BY 2.5 AR)"
+  era5: "Generated using modified Copernicus Climate Change Service information, ERA5 (CC BY 4.0)"
 
 rate_limit: {per_minute: 60, burst: 20}  # default per API key; a key can have its own
 max_body_bytes: 4096

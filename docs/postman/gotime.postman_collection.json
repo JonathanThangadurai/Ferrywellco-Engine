@@ -1,8 +1,8 @@
 {
   "info": {
     "_postman_id": "5f8e2b8e-6a1d-4f7e-9c1b-2d7f3c4a9b10",
-    "name": "GOTime API 0.1.0 (sandbox)",
-    "description": "GOTime API sandbox requests (docs/partner-guide.md). Responses in the sandbox are synthetic examples, not guidance. The folder 'Test environment only' needs the CI test setup (fixed clocks, a revoked key).",
+    "name": "GOTime API 0.2.0 (sandbox)",
+    "description": "GOTime API sandbox requests (docs/partner-guide.md). Responses in the sandbox are synthetic examples, not guidance. The folder 'Conditions (Argentina)' calls GET /v1/conditions; a tester who only has that endpoint runs only that folder. The folder 'Test environment only' needs the CI test setup (fixed clocks, a revoked key).",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "event": [
@@ -330,6 +330,316 @@
                   "language": "json"
                 }
               }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Conditions (Argentina)",
+      "description": "GET /v1/conditions: hourly weather and air quality, daily air means and local climate for one point in mainland Argentina. The first request in a new climate cell can take 30-40 s.",
+      "item": [
+        {
+          "name": "Buenos Aires",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status 200\", () => pm.response.to.have.status(200));",
+                  "const b = pm.response.json();",
+                  "pm.test(\"72 hours\", () => pm.expect(b.hourly.length).to.eql(72));",
+                  "pm.test(\"time zone\", () => pm.expect(b.location.timezone).to.eql(\"America/Argentina/Buenos_Aires\"));",
+                  "pm.test(\"hourly fields with units\", () => pm.expect(b.hourly[0]).to.have.all.keys(\"time\", \"t2m_c\", \"rh2m_pct\", \"wind10m_ms\", \"ssrd_wm2\", \"precip_mm\", \"pm25_ugm3\", \"pm10_ugm3\", \"no2_ugm3\", \"o3_ugm3\"));",
+                  "pm.test(\"local time offset -03:00\", () => pm.expect(b.hourly[0].time).to.match(/-03:00$/));",
+                  "pm.test(\"one status per source\", () => pm.expect(b.data.sources.map(s => s.source)).to.eql([\"smn_wrf\", \"cams_global\", \"era5\"]));",
+                  "pm.test(\"source status values\", () => b.data.sources.forEach(s => pm.expect([\"ok\", \"degraded\", \"unavailable\"]).to.include(s.status)));",
+                  "pm.test(\"pollen not assessed\", () => pm.expect(b.pollen.status).to.eql(\"not_assessed\"));",
+                  "pm.test(\"no OpenAQ\", () => pm.expect(pm.response.text().toLowerCase()).to.not.include(\"openaq\"));",
+                  "pm.test(\"data ok (fixed test clock or freshly prepared stores)\", () => { if (pm.environment.get(\"expectFresh\") === \"true\") pm.expect(b.data.status).to.eql(\"ok\"); });",
+                  "pm.test(\"grid points with distance\", () => { const s = b.location.grid_points.map(g => g.source); pm.expect(s).to.include(\"smn_wrf\"); pm.expect(s).to.include(\"cams_global\"); b.location.grid_points.forEach(g => pm.expect(g.distance_km).to.be.a(\"number\")); });",
+                  "pm.test(\"SMN grid point within 5 km\", () => { const g = b.location.grid_points.find(g => g.source === \"smn_wrf\"); if (g) pm.expect(g.distance_km).to.be.below(5); });",
+                  "pm.test(\"daily air, WHO periods\", () => pm.expect(b.daily_air[0]).to.have.all.keys(\"date\", \"pm25_ugm3_max_mean24h\", \"pm10_ugm3_max_mean24h\", \"no2_ugm3_max_mean24h\", \"o3_ugm3_max_mean8h\"));",
+                  "pm.test(\"local climate\", () => { pm.expect(b.local_climate.status).to.eql(\"ok\"); pm.expect(b.local_climate.season).to.eql(\"Nov-Mar\"); });",
+                  "pm.test(\"attribution includes SMN\", () => pm.expect(b.data.attribution.join(\" \")).to.include(\"CC BY 2.5 AR\"));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{apiKey}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/conditions?lat=-34.6037&lon=-58.3816",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "conditions"
+              ],
+              "query": [
+                {
+                  "key": "lat",
+                  "value": "-34.6037"
+                },
+                {
+                  "key": "lon",
+                  "value": "-58.3816"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Cordoba",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status 200\", () => pm.response.to.have.status(200));",
+                  "const b = pm.response.json();",
+                  "pm.test(\"72 hours\", () => pm.expect(b.hourly.length).to.eql(72));",
+                  "pm.test(\"time zone\", () => pm.expect(b.location.timezone).to.eql(\"America/Argentina/Buenos_Aires\"));",
+                  "pm.test(\"hourly fields with units\", () => pm.expect(b.hourly[0]).to.have.all.keys(\"time\", \"t2m_c\", \"rh2m_pct\", \"wind10m_ms\", \"ssrd_wm2\", \"precip_mm\", \"pm25_ugm3\", \"pm10_ugm3\", \"no2_ugm3\", \"o3_ugm3\"));",
+                  "pm.test(\"local time offset -03:00\", () => pm.expect(b.hourly[0].time).to.match(/-03:00$/));",
+                  "pm.test(\"one status per source\", () => pm.expect(b.data.sources.map(s => s.source)).to.eql([\"smn_wrf\", \"cams_global\", \"era5\"]));",
+                  "pm.test(\"source status values\", () => b.data.sources.forEach(s => pm.expect([\"ok\", \"degraded\", \"unavailable\"]).to.include(s.status)));",
+                  "pm.test(\"pollen not assessed\", () => pm.expect(b.pollen.status).to.eql(\"not_assessed\"));",
+                  "pm.test(\"no OpenAQ\", () => pm.expect(pm.response.text().toLowerCase()).to.not.include(\"openaq\"));",
+                  "pm.test(\"data ok (fixed test clock or freshly prepared stores)\", () => { if (pm.environment.get(\"expectFresh\") === \"true\") pm.expect(b.data.status).to.eql(\"ok\"); });",
+                  "pm.test(\"Cordoba rounded\", () => pm.expect(b.location.lat).to.eql(-31.42));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{apiKey}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/conditions?lat=-31.4201&lon=-64.1888",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "conditions"
+              ],
+              "query": [
+                {
+                  "key": "lat",
+                  "value": "-31.4201"
+                },
+                {
+                  "key": "lon",
+                  "value": "-64.1888"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Mendoza (24 hours)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status 200\", () => pm.response.to.have.status(200));",
+                  "const b = pm.response.json();",
+                  "pm.test(\"24 hours\", () => pm.expect(b.hourly.length).to.eql(24));",
+                  "pm.test(\"time zone\", () => pm.expect(b.location.timezone).to.eql(\"America/Argentina/Buenos_Aires\"));",
+                  "pm.test(\"hourly fields with units\", () => pm.expect(b.hourly[0]).to.have.all.keys(\"time\", \"t2m_c\", \"rh2m_pct\", \"wind10m_ms\", \"ssrd_wm2\", \"precip_mm\", \"pm25_ugm3\", \"pm10_ugm3\", \"no2_ugm3\", \"o3_ugm3\"));",
+                  "pm.test(\"local time offset -03:00\", () => pm.expect(b.hourly[0].time).to.match(/-03:00$/));",
+                  "pm.test(\"one status per source\", () => pm.expect(b.data.sources.map(s => s.source)).to.eql([\"smn_wrf\", \"cams_global\", \"era5\"]));",
+                  "pm.test(\"source status values\", () => b.data.sources.forEach(s => pm.expect([\"ok\", \"degraded\", \"unavailable\"]).to.include(s.status)));",
+                  "pm.test(\"pollen not assessed\", () => pm.expect(b.pollen.status).to.eql(\"not_assessed\"));",
+                  "pm.test(\"no OpenAQ\", () => pm.expect(pm.response.text().toLowerCase()).to.not.include(\"openaq\"));",
+                  "pm.test(\"data ok (fixed test clock or freshly prepared stores)\", () => { if (pm.environment.get(\"expectFresh\") === \"true\") pm.expect(b.data.status).to.eql(\"ok\"); });",
+                  "pm.test(\"Mendoza rounded\", () => pm.expect(b.location.lon).to.eql(-68.85));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{apiKey}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/conditions?lat=-32.8895&lon=-68.8458&hours=24",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "conditions"
+              ],
+              "query": [
+                {
+                  "key": "lat",
+                  "value": "-32.8895"
+                },
+                {
+                  "key": "lon",
+                  "value": "-68.8458"
+                },
+                {
+                  "key": "hours",
+                  "value": "24"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Outside Argentina (Amsterdam): 422",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status 422\", () => pm.response.to.have.status(422));",
+                  "pm.test(\"problem+json\", () => pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\"));",
+                  "pm.test(\"code not-covered\", () => pm.expect(pm.response.json().code).to.eql(\"not-covered\"));",
+                  "pm.test(\"request id\", () => pm.expect(pm.response.headers.get(\"X-Request-ID\")).to.be.a(\"string\"));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{apiKey}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/conditions?lat=52.37&lon=4.9",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "conditions"
+              ],
+              "query": [
+                {
+                  "key": "lat",
+                  "value": "52.37"
+                },
+                {
+                  "key": "lon",
+                  "value": "4.9"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Missing key: 401",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status 401\", () => pm.response.to.have.status(401));",
+                  "pm.test(\"problem+json\", () => pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\"));",
+                  "pm.test(\"code unauthorized\", () => pm.expect(pm.response.json().code).to.eql(\"unauthorized\"));",
+                  "pm.test(\"request id\", () => pm.expect(pm.response.headers.get(\"X-Request-ID\")).to.be.a(\"string\"));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/v1/conditions?lat=-34.6037&lon=-58.3816",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "conditions"
+              ],
+              "query": [
+                {
+                  "key": "lat",
+                  "value": "-34.6037"
+                },
+                {
+                  "key": "lon",
+                  "value": "-58.3816"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Bad latitude: 400",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"status 400\", () => pm.response.to.have.status(400));",
+                  "pm.test(\"problem+json\", () => pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\"));",
+                  "pm.test(\"code invalid-request\", () => pm.expect(pm.response.json().code).to.eql(\"invalid-request\"));",
+                  "pm.test(\"request id\", () => pm.expect(pm.response.headers.get(\"X-Request-ID\")).to.be.a(\"string\"));",
+                  "pm.test(\"names the field, not the value\", () => { const e = pm.response.json().errors; pm.expect(e[0].field).to.eql(\"lat\"); pm.expect(JSON.stringify(e)).to.not.include(\"abc\"); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{apiKey}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/conditions?lat=abc&lon=-58.3816",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "conditions"
+              ],
+              "query": [
+                {
+                  "key": "lat",
+                  "value": "abc"
+                },
+                {
+                  "key": "lon",
+                  "value": "-58.3816"
+                }
+              ]
             }
           }
         }
