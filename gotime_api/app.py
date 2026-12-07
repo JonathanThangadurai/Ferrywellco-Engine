@@ -1,7 +1,9 @@
 """The GOTime API (FastAPI, kept thin): routes, auth, rate limits, request ids, errors, caching headers.
 
-It only reads the in-memory snapshot; it never reads Parquet, downloads data or runs the expensive part
-of an engine (docs/api-design.md). Logic lives in guidance.py, locations.py and freshness.py.
+/v1/guidance and /v1/coverage only read the in-memory snapshot; they never read Parquet, download data or
+run the expensive part of an engine (docs/api-design.md). /v1/conditions (Argentina test endpoint) reads
+the prepared stores and the climate cache (conditions.py). Logic lives in guidance.py, locations.py,
+freshness.py and conditions.py.
 """
 
 import logging
@@ -19,6 +21,8 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .auth import KeyRecord, KeyStore
+from .conditions import build as build_conditions
+from .conditions import parse_query
 from .guidance import coverage, etag, handle, max_age_s
 from .logs import ACCESS, setup_logging
 from .metrics import Metrics
@@ -72,7 +76,7 @@ def create_app(
 
     app = FastAPI(
         title="GOTime API",
-        version="0.1.0",
+        version="0.2.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -120,13 +124,18 @@ def create_app(
         code = {404: "not-found", 405: "method-not-allowed"}.get(e.status_code, "invalid-request")
         return await on_problem(request, Problem(e.status_code, code))
 
-    def authorise(request: Request) -> tuple[KeyRecord, Loaded]:
-        """Key -> rate limit -> the snapshot for the key's mode."""
+    def check_key(request: Request) -> KeyRecord:
+        """Key -> rate limit (endpoints that do not need a snapshot)."""
         key = keys.verify(request.headers.get("authorization"))
         request.state.log.update(key_id=key.key_id, mode=key.mode)
         limiter.check(
             key.key_id, key.rate_per_minute or settings.rate_per_minute, key.rate_burst or settings.rate_burst
         )
+        return key
+
+    def authorise(request: Request) -> tuple[KeyRecord, Loaded]:
+        """Key -> rate limit -> the snapshot for the key's mode."""
+        key = check_key(request)
         store = stores.get(key.mode)
         loaded = store.current if store else None
         if loaded is None:
@@ -188,6 +197,15 @@ def create_app(
         if request.headers.get("if-none-match") == headers["ETag"]:
             return Response(status_code=304, headers=headers)
         return JSONResponse(body, headers=headers)
+
+    @app.get("/v1/conditions")
+    def get_conditions(request: Request):
+        """Sync on purpose: FastAPI runs it in a worker thread (a new climate cell can take ~40 s)."""
+        check_key(request)
+        lat, lon, hours = parse_query(request.query_params)
+        body, fields = build_conditions(lat, lon, hours, settings, clock(), request.state.request_id)
+        request.state.log.update(fields)
+        return JSONResponse(body, headers={"Cache-Control": "private, max-age=300"})
 
     return app
 

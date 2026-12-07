@@ -31,7 +31,7 @@ import pandas as pd
 from . import climate, prepared
 from .config import only_location
 from .read import max_8h_mean, mean_24h
-from .schema import SITE_COLUMNS, empty_hourly, normalise, validate
+from .schema import ALTERNATIVE_SITE_SUFFIX, SITE_COLUMNS, empty_hourly, normalise, validate
 from .sources._common import utc
 
 log = logging.getLogger(__name__)
@@ -62,7 +62,7 @@ class PointResult:
 
     def table(self) -> pd.DataFrame:
         """One row per local hour, one column per variable; weather from SMN WRF where it has a value."""
-        df = self.hourly
+        df = default_cells(self.hourly)
         if df.empty:
             return pd.DataFrame()
         rank = {"smn_wrf": 0, "ecmwf_ifs": 1, "cams_global": 0}
@@ -76,8 +76,7 @@ class PointResult:
 
 def default_tz(lat: float, lon: float) -> str:
     """Argentina's zone inside the Argentina box; otherwise UTC (pass tz to set it)."""
-    lat_min, lat_max, lon_min, lon_max = ARGENTINA_BOX
-    return ARGENTINA_TZ if lat_min <= lat <= lat_max and lon_min <= lon <= lon_max else "UTC"
+    return ARGENTINA_TZ if in_argentina(lat, lon) else "UTC"
 
 
 def ad_hoc_location(lat: float, lon: float, tz: str) -> dict:
@@ -190,12 +189,77 @@ def lookup(
     return PointResult(lat, lon, tz, hourly.reset_index(drop=True), daily, clim, sites, status, obs)
 
 
+def default_cells(hourly: pd.DataFrame) -> pd.DataFrame:
+    """Rows of the default cell per source (drops the CAMS `:coastal` alternative cell)."""
+    if hourly.empty:
+        return hourly
+    return hourly[~hourly["site_id"].fillna("").str.endswith(ALTERNATIVE_SITE_SUFFIX)]
+
+
+def in_argentina(lat: float, lon: float) -> bool:
+    lat_min, lat_max, lon_min, lon_max = ARGENTINA_BOX
+    return lat_min <= lat <= lat_max and lon_min <= lon <= lon_max
+
+
+def lookup_prepared(
+    lat: float, lon: float, hours: int = 72, now=None, workdir: Path | None = None
+) -> PointResult:
+    """The point lookup for the API: prepared stores and the climate cache only, never a live forecast fetch.
+
+    SMN WRF and CAMS global come only from their prepared stores; when a store is missing, stale or does
+    not cover the point, that source is reported (status text) and its values stay missing. There is no
+    ECMWF fallback and no OpenAQ. The ERA5 percentiles come from the cache; a cell not cached yet is
+    fetched once (about 30-40 s) and then cached.
+    """
+    from .sources import cams_global, smn_wrf
+
+    check_coordinates(lat, lon)
+    tz = default_tz(lat, lon)
+    loc = ad_hoc_location(lat, lon, tz)
+    status: dict[str, str] = {}
+    frames, site_frames, clim = [], [], {}
+    for name, read in (("smn_wrf", smn_wrf.read_point), ("cams_global", cams_global.read_point)):
+        try:
+            batch = read(POINT_ID, loc, now)
+        except (prepared.NotPrepared, prepared.Stale, prepared.OutsideDomain) as exc:
+            status[name] = str(exc)
+            continue
+        except Exception as exc:  # a broken store must not stop the other source
+            log.warning(
+                "prepared lookup: %s failed: %s", name, type(exc).__name__
+            )  # no message: no coordinates
+            status[name] = f"failed: {type(exc).__name__}"
+            continue
+        status[name] = "ok"
+        frames.append(batch.hourly)
+        site_frames.append(batch.sites)
+    try:
+        with tempfile.TemporaryDirectory(prefix="gotime-climate-") as tmp:
+            clim = climate.lookup(lat, lon, tz, Path(tmp), now, cache=climate.cache_dir())
+        status["era5"] = "ok"
+    except Exception as exc:
+        log.warning("prepared lookup: ERA5 climate failed: %s", type(exc).__name__)
+        status["era5"] = f"failed: {type(exc).__name__}"
+    hourly = normalise(pd.concat(frames, ignore_index=True)) if frames else empty_hourly()
+    hourly = default_cells(hourly)
+    start = utc(now or pd.Timestamp.now(tz="UTC")).floor("h")
+    end = start + pd.Timedelta(hours=hours)
+    daily = daily_air(hourly, tz)
+    hourly = hourly[(hourly["valid_time_utc"] >= start) & (hourly["valid_time_utc"] < end)]
+    sites = pd.concat(site_frames, ignore_index=True) if site_frames else pd.DataFrame(columns=SITE_COLUMNS)
+    sites = sites[~sites["site_id"].str.endswith(ALTERNATIVE_SITE_SUFFIX)]
+    return PointResult(
+        lat, lon, tz, hourly.reset_index(drop=True), daily, clim, sites.reset_index(drop=True), status
+    )
+
+
 def daily_air(hourly: pd.DataFrame, tz: str) -> pd.DataFrame:
     """Per local day: the highest 24-hour mean of PM2.5, PM10 and NO2, and the maximum 8-hour O3 mean.
 
     These are the averaging periods of the WHO guidelines; single hours only rank hours.
     """
-    air = hourly[hourly["source"] == "cams_global"]
+    air = default_cells(hourly)
+    air = air[air["source"] == "cams_global"]
     if air.empty:
         return pd.DataFrame()
     out = []
@@ -207,5 +271,5 @@ def daily_air(hourly: pd.DataFrame, tz: str) -> pd.DataFrame:
         out.append(m.groupby("local_date")["value"].max().rename(f"{var}_max_mean24h"))
     o3 = max_8h_mean(air, "o3_ugm3", tz)
     if not o3.empty:
-        out.append(o3.set_index("local_date")["value"].rename("o3_ugm3_max8h"))
+        out.append(o3.set_index("local_date")["value"].rename("o3_ugm3_max_mean8h"))
     return pd.concat(out, axis=1).round(1) if out else pd.DataFrame()

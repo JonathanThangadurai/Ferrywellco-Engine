@@ -86,6 +86,8 @@ Target server: Hetzner VPS, 4 GB RAM, 40 GB disk.
 - GitHub Actions secrets: KNMI_API_KEY, KNMI_EDR_API_KEY, COPERNICUS_KEY, OPENAQ_API_KEY; variables: ADS_URL, CDS_URL.
   Heartbeats: HC_PING_INGEST/PRECOMPUTE/MONITOR (env; never log or commit).
 - [x] Argentina point lookup: SMN prepared store, CAMS global, OpenAQ, ERA5; verified live 5 Dec 2026. Merged (PR #13).
-- [ ] Argentina fast lookup: branch `argentina-fast-lookup` (CAMS global prepared store with CAMS lsm, ERA5 climate
-  cache, CAMS longitude fix). PR open, awaiting review. Scheduler jobs for `prepare smn_wrf|cams_global` come when
-  there is a server.
+- [x] Argentina fast lookup: CAMS global prepared store with CAMS lsm, ERA5 climate cache, CAMS longitude fix.
+  Merged (PR #14). Scheduler jobs for `prepare smn_wrf|cams_global` come when there is a server.
+- [ ] API 0.2.0 `GET /v1/conditions` (Argentina test endpoint; prepared stores + climate cache only, no OpenAQ,
+  no snapshot needed): branch `api-conditions-endpoint`, PR open. Public test via Cloudflare quick tunnel
+  (docs/operations.md). CI Newman runs it on synthetic stores in tests/fixtures/e2e (make_snapshot conditions).

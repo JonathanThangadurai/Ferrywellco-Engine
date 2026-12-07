@@ -17,6 +17,7 @@ fetched again, which is only slower).
 
 import json
 import logging
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -33,6 +34,7 @@ log = logging.getLogger(__name__)
 DATASET = "reanalysis-era5-single-levels-timeseries"
 YEARS = 20
 PERCENTILES = (75, 90, 99)
+_FETCH_LOCK = threading.Lock()  # one CDS request at a time per process (CDS queue rule)
 ATTRIBUTION = "Copernicus Climate Change Service (C3S), ERA5 hourly time series, CC BY 4.0"
 
 
@@ -112,12 +114,29 @@ def lookup(lat: float, lon: float, tz: str, workdir: Path, now=None, cache: Path
     With `cache`, a stored result for the point's cell (same time zone) is returned without a request,
     and a new result is stored. `cache` in the result says "hit" or "stored".
     """
-    if cache is not None:
-        path = cache_file(cache, *cell_of(lat, lon))
-        if path.exists():
-            out = json.loads(path.read_text())
-            if out.get("tz") == tz:
-                return out | {"cache": "hit"}
+    cached = read_cache(cache, lat, lon, tz)
+    if cached:
+        return cached
+    with _FETCH_LOCK:  # two requests for the same new cell: the second one finds the first one's result
+        return (
+            cached
+            if (cached := read_cache(cache, lat, lon, tz))
+            else _fetch_and_store(lat, lon, tz, workdir, now, cache)
+        )
+
+
+def read_cache(cache: Path | None, lat: float, lon: float, tz: str) -> dict | None:
+    if cache is None:
+        return None
+    path = cache_file(cache, *cell_of(lat, lon))
+    if path.exists():
+        out = json.loads(path.read_text())
+        if out.get("tz") == tz:
+            return out | {"cache": "hit"}
+    return None
+
+
+def _fetch_and_store(lat: float, lon: float, tz: str, workdir: Path, now, cache: Path | None) -> dict:
     ds = open_download(fetch(lat, lon, workdir / "era5_timeseries.nc", now))
     out = warm_season_percentiles(hourly_t2m_c(ds), lat, tz)
     for name in ("latitude", "longitude"):

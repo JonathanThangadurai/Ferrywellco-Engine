@@ -132,3 +132,136 @@ class ContractClient(TestClient):
         response = super().request(method, url, *args, **kwargs)
         self.contract.check(method, str(url).split("?")[0], response)
         return response
+
+
+# ---- synthetic prepared stores for /v1/conditions (Argentina) ----
+# SYNTHETIC values in the layout of the real stores (gotime-data prepare smn_wrf | cams_global). Used by
+# tests/test_conditions.py and written into tests/fixtures/e2e/ for the Newman run (make_snapshot.py).
+
+CITIES_AR = {
+    "buenos_aires": (-34.6037, -58.3816),
+    "cordoba": (-31.4201, -64.1888),
+    "mendoza": (-32.8895, -68.8458),
+}
+CAMS_LATS = [round(-22.0 - 0.4 * i, 1) for i in range(84)]  # -22.0 .. -55.2, descending as from the ADS
+CAMS_LONS = [round(-73.6 + 0.4 * i, 1) for i in range(51)]  # -73.6 .. -53.6
+CAMS_SEA_CELL = (-34.8, -58.4)  # made "sea" (lsm 0.3), so Buenos Aires gets the land cell -34.4, -58.4
+
+
+def synthetic_smn_store(run: pd.Timestamp, centres=(CITIES_AR["buenos_aires"],)) -> None:
+    """An SMN WRF store: one 10 x 10 patch of 0.04 deg points around each centre, stacked along y.
+
+    T2 = 20 + (lead % 10) C, HR2 60 %, wind 4 m/s, PP 0.2 mm/h, ACSWDNB growing by 100 W/m2 an hour.
+    """
+    import h5py
+    import numpy as np
+
+    from gotime_data.sources import smn_wrf
+
+    patches = [
+        (
+            round(lat, 1) - 0.2 + 0.04 * np.arange(10)[:, None] + 0 * np.arange(10)[None, :],
+            round(lon, 1) - 0.2 + 0 * np.arange(10)[:, None] + 0.04 * np.arange(10)[None, :],
+        )
+        for lat, lon in centres
+    ]
+    lat = np.vstack([p[0] for p in patches]).astype("float32")
+    lon = np.vstack([p[1] for p in patches]).astype("float32")
+    leads = np.arange(smn_wrf.MAX_LEAD + 1)
+    ones = np.ones((len(leads), *lat.shape), dtype="float32")
+    path = smn_wrf.store_path(run)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    gz = {"compression": "gzip", "compression_opts": 4}
+    with h5py.File(path, "w") as f:
+        f.attrs.update(
+            {"missing_leads": np.asarray([], dtype="int32"), "run": run.isoformat(), "synthetic": 1}
+        )
+        f["lead"] = leads.astype("int32")
+        f.create_dataset("lat", data=lat, **gz)
+        f.create_dataset("lon", data=lon, **gz)
+        f.create_dataset("T2", data=ones * (20 + leads[:, None, None] % 10), **gz)
+        f.create_dataset("HR2", data=ones * 60, **gz)
+        f.create_dataset("magViento10", data=ones * 4, **gz)
+        f.create_dataset("PP", data=ones * 0.2, **gz)
+        f.create_dataset("ACSWDNB", data=ones * 3600 * 100 * leads[:, None, None], **gz)
+
+
+def cams_forecast(variables: dict[str, float], run: pd.Timestamp, level: bool, lats, lons):
+    """A dataset shaped like an ADS CAMS global NetCDF (level-137 longitudes 0..360, as from the ADS)."""
+    import numpy as np
+    import xarray as xr
+
+    steps = pd.to_timedelta(range(121), unit="h")
+    dims = (
+        "forecast_period",
+        "forecast_reference_time",
+        *(("model_level",) if level else ()),
+        "latitude",
+        "longitude",
+    )
+    shape = (len(steps), 1, *((1,) if level else ()), len(lats), len(lons))
+    coords = {
+        "forecast_period": steps,
+        "forecast_reference_time": [run.tz_localize(None)],
+        "latitude": list(lats),
+        "longitude": [lon + 360 for lon in lons] if level else list(lons),
+        "valid_time": (("forecast_reference_time", "forecast_period"), [run.tz_localize(None) + steps]),
+    }
+    if level:
+        coords["model_level"] = [137.0]
+    return xr.Dataset({k: (dims, np.full(shape, v, dtype="float32")) for k, v in variables.items()}, coords)
+
+
+def synthetic_cams_store(run: pd.Timestamp) -> None:
+    """A CAMS global store for the whole Argentina box plus the CAMS land-sea mask (constant values, zlib)."""
+    import numpy as np
+    import xarray as xr
+
+    from gotime_data import prepared
+    from gotime_data.sources import cams_global
+
+    folder = prepared.store_dir("cams_global") / f"{run:%Y%m%d%H}"
+    folder.mkdir(parents=True, exist_ok=True)
+    zlib = lambda ds: {v: {"zlib": True, "complevel": 4} for v in ds.data_vars}  # noqa: E731
+    sfc = cams_forecast(
+        {"pm2p5": 1.2e-8, "pm10": 2e-8, "sp": 101325.0, "t2m": 298.15}, run, False, CAMS_LATS, CAMS_LONS
+    )
+    lev = cams_forecast({"no2": 2e-8, "go3": 5e-8}, run, True, CAMS_LATS, CAMS_LONS)
+    sfc.to_netcdf(folder / "surface.nc", encoding=zlib(sfc))
+    lev.to_netcdf(folder / "level137.nc", encoding=zlib(lev))
+    lsm = np.ones((len(CAMS_LATS), len(CAMS_LONS)), dtype="float32")
+    lsm[CAMS_LATS.index(CAMS_SEA_CELL[0]), CAMS_LONS.index(CAMS_SEA_CELL[1])] = 0.3
+    mask = xr.Dataset(
+        {"lsm": (("latitude", "longitude"), lsm)}, {"latitude": CAMS_LATS, "longitude": CAMS_LONS}
+    )
+    target = cams_global.static_lsm_file()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mask.to_netcdf(target, encoding=zlib(mask))
+
+
+def synthetic_climate_cache(points=None) -> None:
+    """Climate cache entries (SYNTHETIC percentiles) for the ERA5 cells of the points (default: CITIES_AR)."""
+    import json
+
+    from gotime_data import climate
+
+    cache = climate.cache_dir()
+    cache.mkdir(parents=True, exist_ok=True)
+    for lat, lon in points or CITIES_AR.values():
+        clat, clon = climate.cell_of(round(lat, 2), round(lon, 2))
+        entry = {
+            "variable": "daily mean t2m_c, warm season",
+            "season": "Nov-Mar",
+            "p75_c": 24.9,
+            "p90_c": 26.5,
+            "p99_c": 29.3,
+            "n_days": 3024,
+            "first_year": 2006,
+            "last_year": 2025,
+            "era5_cell_lat": clat,
+            "era5_cell_lon": clon,
+            "source": "era5",
+            "tz": "America/Argentina/Buenos_Aires",
+            "synthetic": True,
+        }
+        climate.cache_file(cache, clat, clon).write_text(json.dumps(entry, indent=1))

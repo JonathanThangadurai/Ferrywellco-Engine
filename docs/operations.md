@@ -154,3 +154,46 @@ by the old version, until the next precompute. To avoid the gap, run
   ```
   docker compose logs api --no-log-prefix | grep '"msg": "metrics"' | tail -5
   ```
+
+## Public test via Cloudflare Tunnel (laptop)
+
+For an external tester who calls `GET /v1/conditions` (Argentina) with Postman, before there is a server.
+**It only works while the laptop is on, awake and online**; the public URL changes every time the tunnel
+starts.
+
+1. **Prepare the data** (repeat about twice a day, e.g. 06 and 18 UTC; SMN counts as stale after 24 h and
+   CAMS after 36 h, and stale sources come back as `unavailable`):
+   ```
+   uv run gotime-data prepare smn_wrf        # ~4 min, ~2.7 GB download, ~0.5 GB store
+   uv run gotime-data prepare cams_global    # ~2.5 min (ADS queue), 8 MB
+   ```
+2. **Start the API** (no snapshot is needed for this endpoint; `/v1/ready` will say 503, which is fine):
+   ```
+   uv run gotime-api serve --port 8000
+   ```
+3. **Create a sandbox key** for the tester. The key is written once to a file readable by you only; send it
+   over a secure channel, then delete the file:
+   ```
+   uv run gotime-api keys create --partner conditions-test --mode sandbox
+   ```
+4. **Install cloudflared** once (not done by the repo tooling). macOS: `brew install cloudflared`; other
+   systems: Cloudflare's "Downloads" page for cloudflared.
+5. **Start a quick tunnel** (no Cloudflare account needed):
+   ```
+   cloudflared tunnel --url http://localhost:8000
+   ```
+   It prints a `https://<random words>.trycloudflare.com` address. Give the tester that address as `baseUrl`
+   for the Postman environment (`docs/postman/gotime.postman_environment.json`) and tell them to run the
+   folder **Conditions (Argentina)**.
+6. **Keep the laptop awake** while the test runs (macOS: `caffeinate -dimsu` in another terminal).
+7. **Afterwards:** stop the tunnel (Ctrl-C) and the API, and revoke the key:
+   ```
+   uv run gotime-api keys revoke <key_id>
+   ```
+
+Notes:
+- Cloudflare terminates TLS for the tunnel, so it sees full URLs, including the coordinates in the query
+  string. Use test points (city centres), not people's real positions.
+- A climate cell that is not cached yet takes 30-40 s on its first request; requests in Buenos Aires,
+  Cordoba and Mendoza are cached after one call each.
+- Rate limits and key checks are the same as on the server; the request log (stdout) holds no coordinates.
