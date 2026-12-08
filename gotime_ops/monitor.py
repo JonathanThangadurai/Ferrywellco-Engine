@@ -3,9 +3,9 @@
 What it checks follows the serving mode (GOTIME_SERVING_MODE / config/serving.yaml, as in the API):
   always              /v1/ready is 200
   guidance or both    /v1/coverage lists a location with a date; one sandbox /v1/guidance answers 200
-  conditions or both  GET /v1/conditions for Buenos Aires answers 200, and the prepared stores are fresh:
-                      SMN WRF and CAMS global "ok" (not degraded or unavailable), run quality passed,
-                      local climate cached
+  conditions or both  GET /v1/conditions for every showcase city (config/showcase_cities.yaml), one
+                      after another with hours=1: 200, SMN WRF and CAMS global "ok" (fresh, not degraded
+                      or unavailable), run quality passed, no rejected newer run, local climate cached
 Uses a dedicated monitor key (GOTIME_MONITOR_KEY, a sandbox key; never logged). Logs latency and data
 age per source as a metrics line.
 """
@@ -17,12 +17,11 @@ import time
 import httpx
 
 from gotime_api.settings import load_settings
+from gotime_data import showcase
 
 from .heartbeat import MONITOR, ping
 
 log = logging.getLogger(__name__)
-
-PROBE_POINT = {"lat": -34.6037, "lon": -58.3816, "hours": 1}  # Buenos Aires (a city centre, not a person)
 
 
 class Failed(Exception):
@@ -65,14 +64,9 @@ def check_guidance(http: httpx.Client, headers: dict) -> dict:
     }
 
 
-def check_conditions(http: httpx.Client, headers: dict) -> dict:
-    """GET /v1/conditions (Buenos Aires): 200, both forecast stores ok and passed, climate cached."""
-    t0 = time.perf_counter()
-    r = http.get("/v1/conditions", params=PROBE_POINT, headers=headers)
-    latency_ms = round((time.perf_counter() - t0) * 1000, 1)
-    if r.status_code != 200:
-        raise Failed(f"/v1/conditions {r.status_code} {_code(r)}")
-    data = r.json()
+def city_problems(data: dict) -> list[str]:
+    """What is wrong in one /v1/conditions answer: forecast sources not ok, not gated or with a rejected
+    newer run, and the local climate."""
     sources = {s["source"]: s for s in data["data"]["sources"]}
     problems = []
     for name in ("smn_wrf", "cams_global"):
@@ -85,11 +79,32 @@ def check_conditions(http: httpx.Client, headers: dict) -> dict:
             problems.append(f"{name} newer run rejected")
     if data["local_climate"]["status"] != "ok":
         problems.append(f"climate {data['local_climate'].get('reason', 'unavailable')}")
-    if problems:
-        raise Failed("/v1/conditions: " + "; ".join(problems))
+    return problems
+
+
+def check_conditions(http: httpx.Client, headers: dict) -> dict:
+    """GET /v1/conditions for every showcase city, one after another (1 hour each, light): 200, both
+    forecast sources ok and gated, no rejected newer run, local climate cached."""
+    failed, ages, slowest = [], {}, 0.0
+    for cid, city in showcase.cities().items():
+        t0 = time.perf_counter()
+        params = {"lat": city["lat"], "lon": city["lon"], "hours": 1}
+        r = http.get("/v1/conditions", params=params, headers=headers)
+        slowest = max(slowest, (time.perf_counter() - t0) * 1000)
+        if r.status_code != 200:
+            raise Failed(f"/v1/conditions {cid}: {r.status_code} {_code(r)}")
+        data = r.json()
+        if problems := city_problems(data):
+            failed.append(f"{cid}: {', '.join(problems)}")
+        for s in data["data"]["sources"]:
+            if "forecast_age_h" in s:
+                ages[s["source"]] = max(ages.get(s["source"], 0), s["forecast_age_h"])
+    if failed:
+        raise Failed("/v1/conditions: " + "; ".join(failed))
     return {
-        "conditions_latency_ms": latency_ms,
-        "conditions_age_h": {n: sources[n]["forecast_age_h"] for n in ("smn_wrf", "cams_global")},
+        "conditions_cities": len(showcase.cities()),
+        "conditions_slowest_ms": round(slowest, 1),
+        "conditions_age_h": ages,
     }
 
 

@@ -139,18 +139,30 @@ class ContractClient(TestClient):
 # SYNTHETIC values in the layout of the real stores (gotime-data prepare smn_wrf | cams_global). Used by
 # tests/test_conditions.py and written into tests/fixtures/e2e/ for the Newman run (make_snapshot.py).
 
-CITIES_AR = {
-    "buenos_aires": (-34.6037, -58.3816),
-    "cordoba": (-31.4201, -64.1888),
-    "mendoza": (-32.8895, -68.8458),
-}
+
+def _showcase_points() -> dict[str, tuple[float, float]]:
+    from gotime_data import showcase
+
+    return {cid: (c["lat"], c["lon"]) for cid, c in showcase.cities().items()}
+
+
+CITIES_AR = _showcase_points()  # the 11 showcase cities (config/showcase_cities.yaml)
 CAMS_LATS = [round(-22.0 - 0.4 * i, 1) for i in range(84)]  # -22.0 .. -55.2, descending as from the ADS
 CAMS_LONS = [round(-73.6 + 0.4 * i, 1) for i in range(51)]  # -73.6 .. -53.6
 CAMS_SEA_CELL = (-34.8, -58.4)  # made "sea" (lsm 0.3), so Buenos Aires gets the land cell -34.4, -58.4
 
 
-def synthetic_smn_store(run: pd.Timestamp, centres=(CITIES_AR["buenos_aires"],)) -> None:
-    """An SMN WRF store: one 10 x 10 patch of 0.04 deg points around each centre, stacked along y.
+def synthetic_quality(hours: int) -> dict:
+    """The quality record of a synthetic run: passed for every showcase city (the stores are built so)."""
+    return {"status": "passed", "hours": hours, "cities": list(CITIES_AR), "synthetic": True}
+
+
+def synthetic_smn_store(run: pd.Timestamp, centres=None, empty=None) -> None:
+    """An SMN WRF store: one 10 x 10 patch of 0.04 deg points around each centre (default: every showcase
+    city), stacked along y.
+
+    empty: (city id, variable, leads) -> that variable has no value (NaN) at the city's nearest point in
+    those leads, in an otherwise full store (quality gate tests).
 
     T2 = 20 + (lead % 10) C, HR2 60 %, wind 4 m/s, PP 0.2 mm/h, ACSWDNB growing by 100 W/m2 an hour.
     """
@@ -159,6 +171,7 @@ def synthetic_smn_store(run: pd.Timestamp, centres=(CITIES_AR["buenos_aires"],))
 
     from gotime_data.sources import smn_wrf
 
+    centres = centres or tuple(CITIES_AR.values())
     patches = [
         (
             round(lat, 1) - 0.2 + 0.04 * np.arange(10)[:, None] + 0 * np.arange(10)[None, :],
@@ -179,17 +192,27 @@ def synthetic_smn_store(run: pd.Timestamp, centres=(CITIES_AR["buenos_aires"],))
                 "missing_leads": np.asarray([], dtype="int32"),
                 "run": run.isoformat(),
                 "synthetic": 1,
-                "quality": json.dumps({"status": "passed", "hours": len(leads), "synthetic": True}),
+                "quality": json.dumps(synthetic_quality(len(leads))),
             }
         )
         f["lead"] = leads.astype("int32")
         f.create_dataset("lat", data=lat, **gz)
         f.create_dataset("lon", data=lon, **gz)
-        f.create_dataset("T2", data=ones * (20 + leads[:, None, None] % 10), **gz)
-        f.create_dataset("HR2", data=ones * 60, **gz)
-        f.create_dataset("magViento10", data=ones * 4, **gz)
-        f.create_dataset("PP", data=ones * 0.2, **gz)
-        f.create_dataset("ACSWDNB", data=ones * 3600 * 100 * leads[:, None, None], **gz)
+        fields = {
+            "T2": ones * (20 + leads[:, None, None] % 10),
+            "HR2": ones * 60,
+            "magViento10": ones * 4,
+            "PP": ones * 0.2,
+            "ACSWDNB": ones * 3600 * 100 * leads[:, None, None],
+        }
+        if empty:
+            from gotime_data import showcase
+
+            city, var, gap = empty
+            i, j, _ = smn_wrf.nearest_point(lat, lon, *showcase.point(city))
+            fields[var][list(gap), i, j] = np.nan
+        for name, data in fields.items():
+            f.create_dataset(name, data=data, **gz)
 
 
 def cams_forecast(variables: dict[str, float], run: pd.Timestamp, level: bool, lats, lons):
@@ -235,7 +258,7 @@ def synthetic_cams_store(run: pd.Timestamp) -> None:
     lev = cams_forecast({"no2": 2e-8, "go3": 5e-8}, run, True, CAMS_LATS, CAMS_LONS)
     sfc.to_netcdf(folder / "surface.nc", encoding=zlib(sfc))
     lev.to_netcdf(folder / "level137.nc", encoding=zlib(lev))
-    (folder / "quality.json").write_text(json.dumps({"status": "passed", "hours": 121, "synthetic": True}))
+    (folder / "quality.json").write_text(json.dumps(synthetic_quality(121)))
     lsm = np.ones((len(CAMS_LATS), len(CAMS_LONS)), dtype="float32")
     lsm[CAMS_LATS.index(CAMS_SEA_CELL[0]), CAMS_LONS.index(CAMS_SEA_CELL[1])] = 0.3
     mask = xr.Dataset(

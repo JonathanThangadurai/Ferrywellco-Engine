@@ -158,8 +158,10 @@ paths:
       summary: Readiness for the serving mode (no auth)
       description: |
         Serving mode `guidance`: a snapshot is loaded and recent (snapshot_id, snapshot_age_s).
-        Serving mode `conditions`: the SMN WRF and CAMS global prepared stores each have a run within their
-        maximum age (prepared). Serving mode `both`: all of it. 503 otherwise.
+        Serving mode `conditions`: for every showcase city (config/showcase_cities.yaml), the SMN WRF and CAMS
+        global runs are within their maximum age and passed the quality gate at that city's grid point/cell,
+        and the city's local climate is prepared (prepared). Serving mode `both`: all of it. 503 otherwise;
+        in conditions mode the `detail` names each missing source, check and city.
       security: []
       responses:
         '200':
@@ -177,14 +179,17 @@ paths:
                   snapshot_age_s: {type: integer, minimum: 0}
                   prepared:
                     type: object
-                    description: Newest prepared run per forecast source (serving modes conditions and both).
+                    description: Newest prepared run per forecast source, and the number of showcase cities checked (serving modes conditions and both).
+                    properties:
+                      showcase_cities: {type: integer, minimum: 1}
                     additionalProperties:
                       type: object
                       additionalProperties: false
-                      required: [issue_time, age_s]
+                      required: [issue_time, age_s, run_quality]
                       properties:
                         issue_time: {type: string, format: date-time}
                         age_s: {type: integer, minimum: 0}
+                        run_quality: {type: string, enum: [passed]}
         '503': {$ref: '#/components/responses/ProblemRetry'}
 
 components:

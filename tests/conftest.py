@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from gotime_data import keys
+from gotime_data import keys, showcase
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -16,7 +16,8 @@ def offline_keys(tmp_path_factory, monkeypatch):
     serving-mode variables are unset. A test that reaches a real ADS/CDS request by mistake then fails at
     once ("COPERNICUS_KEY is not set") instead of sending it."""
     monkeypatch.setattr(keys, "KEYS_FILE", tmp_path_factory.getbasetemp() / "no-keys.env")
-    names = [*keys.KEY_NAMES, "HC_PING_INGEST", "HC_PING_PRECOMPUTE", "HC_PING_MONITOR", "HC_PING_PREPARE"]
+    names = [*keys.KEY_NAMES, "HC_PING_INGEST", "HC_PING_PRECOMPUTE", "HC_PING_MONITOR"]
+    names += ["HC_PING_PREPARE_SMN", "HC_PING_PREPARE_CAMS", "HC_PING_PREPARE_CLIMATE"]
     for name in [*names, "GOTIME_SERVING_MODE", "GOTIME_MONITOR_KEY"]:
         monkeypatch.delenv(name, raising=False)
 
@@ -42,3 +43,10 @@ def raw_batch(storage):
         return dst
 
     return copy
+
+
+@pytest.fixture
+def showcase_ba(monkeypatch):
+    """Showcase list = Buenos Aires only, for tests whose synthetic grid covers only Buenos Aires."""
+    ba = {"buenos_aires": showcase.cities()["buenos_aires"]}
+    monkeypatch.setattr(showcase, "cities", lambda: dict(ba))

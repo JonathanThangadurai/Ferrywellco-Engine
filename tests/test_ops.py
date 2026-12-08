@@ -2,8 +2,11 @@
 
 import json
 import logging
+import sys
+import time
 from datetime import UTC, datetime, timedelta
 
+import h5py
 import pandas as pd
 import pytest
 from fastapi.testclient import TestClient
@@ -13,10 +16,12 @@ from gotime_api.app import create_app
 from gotime_api.auth import create_key
 from gotime_api.metrics import Metrics
 from gotime_api.settings import load_settings
+from gotime_data import prepared, showcase
+from gotime_data.sources import smn_wrf
 from gotime_engine import SandboxEngine
 from gotime_engine import snapshot as snapshot_files
 from gotime_engine.precompute import run as precompute_run
-from gotime_ops import backup, heartbeat, monitor, prepare_jobs, quality, schedule, scheduler
+from gotime_ops import backup, climate_job, heartbeat, monitor, prepare_jobs, quality, schedule, scheduler
 from tests.api_support import write_forecast
 
 
@@ -195,7 +200,7 @@ def test_scheduler_ingests_checks_and_precomputes(storage, monkeypatch, pings):
     monkeypatch.setattr(scheduler, "SOURCES", {n: FakeSource(n) for n in ("ecmwf", "cams_eu", "cams_global")})
     monkeypatch.setattr(scheduler, "ingest", lambda name: 0)
     monkeypatch.setattr(scheduler, "run_slot_jobs", lambda now, state: None)
-    monkeypatch.setattr(scheduler.prepare_jobs, "tick", lambda now, started=None: None)  # tested below
+    monkeypatch.setattr(scheduler.prepare_jobs, "tick", lambda now: None)  # tested below
 
     scheduler.tick(utc("2026-11-19 09:50"))
     state = scheduler.load_state()
@@ -299,6 +304,12 @@ def test_source_check_reason_is_one_line(storage, monkeypatch):
 
 # ---------------------------------------------------------------- prepare jobs (/v1/conditions)
 
+SMN_HC, CAMS_HC, CLIMATE_HC = (
+    "https://hc.example/smn",
+    "https://hc.example/cams",
+    "https://hc.example/climate",
+)
+
 
 def test_prepare_jobs_follow_the_runs():
     smn = prepare_jobs.forecast_job("smn_wrf", utc("2026-12-05 16:59"))
@@ -314,9 +325,6 @@ def test_prepare_jobs_follow_the_runs():
     assert (
         prepare_jobs.forecast_job("cams_global", utc("2026-12-05 11:59")).key == "cams_global|2026-12-04T12"
     )
-    week = prepare_jobs.weekly_climate_job(utc("2026-12-08 10:00"))  # Tuesday
-    assert (week.key, week.start) == ("climate|week-2026-W50", utc("2026-12-07 04:00"))
-    assert prepare_jobs.weekly_climate_job(utc("2026-12-07 03:59")).key == "climate|week-2026-W49"
 
 
 def test_backoff_doubles_up_to_an_hour():
@@ -326,9 +334,16 @@ def test_backoff_doubles_up_to_an_hour():
 
 
 @pytest.fixture
-def fake_steps(storage, monkeypatch, pings):
+def heartbeats(monkeypatch, pings):
+    monkeypatch.setenv(heartbeat.PREPARE_SMN, SMN_HC)
+    monkeypatch.setenv(heartbeat.PREPARE_CAMS, CAMS_HC)
+    monkeypatch.setenv(heartbeat.PREPARE_CLIMATE, CLIMATE_HC)
+    return pings
+
+
+@pytest.fixture
+def fake_steps(storage, monkeypatch, heartbeats):
     """Replace the real prepare steps (network) by recorded fakes; `fail` names steps that raise."""
-    monkeypatch.setenv(heartbeat.PREPARE, "https://hc.example/prepare")
     done, fail, states = [], set(), []
 
     def steps(job):
@@ -351,10 +366,11 @@ def fake_steps(storage, monkeypatch, pings):
 def test_prepare_job_states_retries_and_deadline(fake_steps, pings):
     done, fail, states = fake_steps
     fail.add(("smn_wrf", "prepare"))
-    t = utc("2026-12-05 17:30")  # SMN 12z due (17:00), CAMS 00z due (12:00); weekly climate past its window
+    t = utc("2026-12-05 17:30")  # SMN 12z due (17:00), CAMS 00z due (12:00)
     prepare_jobs.tick(t)
     jobs = prepare_jobs.load_state()["jobs"]
-    assert states == ["running"] * 3  # each job is saved as running before its steps
+    assert set(states) == {"running"} and len(states) == 3  # saved as running before each step
+    assert set(jobs) == {"cams_global|2026-12-05T00", "smn_wrf|2026-12-05T12"}  # no climate job here
     assert jobs["cams_global|2026-12-05T00"]["status"] == "succeeded"
     smn = jobs["smn_wrf|2026-12-05T12"]
     assert (
@@ -362,20 +378,20 @@ def test_prepare_job_states_retries_and_deadline(fake_steps, pings):
     )
     assert smn["next_try"] == "2026-12-05T17:40:00+00:00"  # first backoff 10 min
     assert ("smn_wrf|2026-12-05T12", "run published") in done  # the first step finished, the job did not
-    assert "climate|week-2026-W49" not in jobs  # never tried within its window: not run late, no alert
+    assert [(m, u) for m, u, _ in pings] == [("GET", CAMS_HC)]  # only CAMS's own check
 
     prepare_jobs.tick(t + timedelta(minutes=5))  # before next_try: nothing
     assert prepare_jobs.load_state()["jobs"]["smn_wrf|2026-12-05T12"]["attempts"] == 1
     prepare_jobs.tick(t + timedelta(minutes=10))
     smn = prepare_jobs.load_state()["jobs"]["smn_wrf|2026-12-05T12"]
     assert smn["attempts"] == 2 and smn["next_try"] == "2026-12-05T18:00:00+00:00"  # 20 min
-    assert ("GET", "https://hc.example/prepare") in [(m, u) for m, u, _ in pings]  # CAMS succeeded
 
     pings.clear()
     prepare_jobs.tick(utc("2026-12-06 03:01"))  # past the SMN deadline (12z + 5 h + 10 h)
     assert prepare_jobs.load_state()["jobs"]["smn_wrf|2026-12-05T12"]["status"] == "failed"
-    fails = [c for c in pings if c[1] == "https://hc.example/prepare/fail"]
-    assert len(fails) == 1 and b"smn_wrf|2026-12-05T12 not prepared by" in fails[0][2]
+    fails = [c for c in pings if c[1].endswith("/fail")]
+    assert len(fails) == 1 and fails[0][1] == SMN_HC + "/fail"  # SMN's own check only
+    assert b"smn_wrf|2026-12-05T12 not prepared by" in fails[0][2]
     prepare_jobs.tick(utc("2026-12-06 03:05"))
     assert len([c for c in pings if c[1].endswith("/fail")]) == 1  # reported once
 
@@ -389,18 +405,6 @@ def test_running_job_left_by_a_restart_is_tried_again(fake_steps):
     assert entry["status"] == "succeeded" and entry["attempts"] == 2 and (key, "prepare") in done
 
 
-def test_climate_on_start_and_weekly(fake_steps):
-    done, _, _ = fake_steps
-    started = utc("2026-12-08 10:00")
-    prepare_jobs.tick(started, started)
-    keys = [k for k, _ in done if k.startswith("climate")]
-    assert keys == ["climate|week-2026-W50", "climate|start-2026-12-08T10:00"]
-    prepare_jobs.tick(started + timedelta(hours=1), started)
-    assert len([k for k, _ in done if k.startswith("climate")]) == 2  # both succeeded: not again
-    prepare_jobs.tick(utc("2026-12-14 04:00"), started)
-    assert done[-1] == ("climate|week-2026-W51", "prepare")
-
-
 def test_a_run_already_in_the_store_needs_no_steps(fake_steps):
     from tests.api_support import synthetic_cams_store
 
@@ -412,9 +416,87 @@ def test_a_run_already_in_the_store_needs_no_steps(fake_steps):
     assert not [d for d in done if d[0].startswith("cams_global")]
 
 
-def test_monitor_in_conditions_mode_probes_conditions(tmp_path, monkeypatch, pings):
-    from dataclasses import replace
+def test_no_prepare_jobs_in_guidance_mode(fake_steps, monkeypatch):
+    done, _, _ = fake_steps
+    monkeypatch.setenv("GOTIME_SERVING_MODE", "guidance")
+    prepare_jobs.tick(utc("2026-12-05 17:30"))
+    assert done == [] and prepare_jobs.load_state() == {"jobs": {}}
+    assert prepare_jobs.recheck_on_start() == []
 
+
+def test_recheck_on_start_removes_runs_that_fail_the_gate(storage):
+    """Runs on disk are checked again at scheduler start (per showcase city): a run with an empty city
+    point is removed and recorded, the older full run is kept and marked passed."""
+    from tests.api_support import synthetic_cams_store, synthetic_smn_store
+
+    old, new = pd.Timestamp("2026-12-05T00:00", tz="UTC"), pd.Timestamp("2026-12-05T12:00", tz="UTC")
+    synthetic_smn_store(old)
+    synthetic_smn_store(new, empty=("salta", "PP", [40, 41]))  # one city, one variable, two hours
+    synthetic_cams_store(old)
+    with h5py.File(smn_wrf.store_path(old), "r+") as f:
+        del f.attrs["quality"]  # prepared before the gate existed
+    lines = prepare_jobs.recheck_on_start()
+    assert [p.stem for p in prepared.runs("smn_wrf")] == ["2026120500"]
+    assert any("2026120512.nc: removed (salta: PP missing in 2 hour(s), leads 40-41)" in x for x in lines)
+    assert prepared.run_quality(smn_wrf.store_path(old))["status"] == "passed"  # re-checked and marked
+    assert prepared.run_quality(smn_wrf.store_path(old))["cities"] == list(showcase.city_ids())
+    report = prepared.quality_report("smn_wrf")
+    assert report["rejected_run"]["issue_time"] == new
+    assert report["rejected_run"]["problems"] == ["recheck: salta: PP missing in 2 hour(s), leads 40-41"]
+    assert "cams_global 2026120500: passed" in lines
+
+
+# ---------------------------------------------------------------- climate job (outside the scheduler)
+
+
+def test_climate_run_within_budget_pings_its_own_check(storage, heartbeats):
+    ok, reason = climate_job.run_once(
+        make_command=lambda deadline: [sys.executable, "-c", "print('2 stored')"]
+    )
+    assert ok and reason == ""
+    assert [(m, u) for m, u, _ in heartbeats] == [("GET", CLIMATE_HC)]
+    state = climate_job.load_state()
+    assert state["last_run"]["status"] == "succeeded" and state["next_run"].endswith("T04:00:00+00:00")
+
+
+def test_climate_run_is_stopped_at_its_budget(storage, heartbeats):
+    """Hard budget: a run that takes longer (CDS queue) is killed and reported; nothing else waits on it."""
+    slow = lambda deadline: [sys.executable, "-c", "import time; time.sleep(30)"]  # noqa: E731
+    t0 = time.monotonic()
+    ok, reason = climate_job.run_once(budget=timedelta(seconds=1), make_command=slow)
+    assert not ok and "time budget" in reason and time.monotonic() - t0 < 10
+    assert heartbeats[-1][1] == CLIMATE_HC + "/fail" and b"time budget" in heartbeats[-1][2]
+    assert climate_job.load_state()["last_run"]["status"] == "failed"
+
+
+def test_climate_failure_reports_the_last_line(storage, heartbeats):
+    fails = lambda deadline: [sys.executable, "-c", "raise SystemExit('climate cells failed: salta: budget')"]  # noqa: E731
+    ok, reason = climate_job.run_once(make_command=fails)
+    assert not ok and reason == "climate cells failed: salta: budget"
+
+
+def test_climate_command_passes_a_soft_deadline():
+    deadline = utc("2026-12-08 10:40")
+    cmd = climate_job.command(deadline)
+    assert cmd[1:] == ["-m", "gotime_data.cli", "prepare", "climate", "--deadline", deadline.isoformat()]
+    assert climate_job.next_weekly(utc("2026-12-08 10:00")) == utc("2026-12-14 04:00")
+    assert climate_job.next_weekly(utc("2026-12-14 03:59")) == utc("2026-12-14 04:00")
+    assert climate_job.next_weekly(utc("2026-12-14 04:00")) == utc("2026-12-21 04:00")
+
+
+def test_scheduler_does_not_run_climate(storage, monkeypatch):
+    """The scheduler loop never touches the CDS: climate is not one of its jobs."""
+    from gotime_data import climate
+
+    monkeypatch.setattr(climate, "prepare", lambda *a, **k: pytest.fail("climate in the scheduler loop"))
+    monkeypatch.setattr(prepare_jobs, "run_job", lambda job, now, state: None)
+    prepare_jobs.tick(utc("2026-12-07 04:30"))  # a Monday, after 04:00
+
+
+# ---------------------------------------------------------------- monitor (conditions)
+
+
+def test_monitor_in_conditions_mode_probes_every_showcase_city(tmp_path, monkeypatch, pings):
     from tests.e2e.make_snapshot import NOW, OUT
 
     monkeypatch.setenv("GOTIME_STORAGE_ROOT", str(OUT))
@@ -424,28 +506,37 @@ def test_monitor_in_conditions_mode_probes_conditions(tmp_path, monkeypatch, pin
     settings = load_settings()
     _, key = create_key(settings.keys_file, "monitor", "sandbox")
     clock = {"now": NOW}
-    api = create_app(replace(settings), clock=lambda: clock["now"], reload_in_background=False)
     seen = []
 
     def client(**kw):
         if "base_url" not in kw:
             return FakeHttp()
-        c = TestClient(api)
+        # A new app per run: its rate limiter starts full, as 15 minutes later (11 requests per run).
+        c = TestClient(create_app(settings, clock=lambda: clock["now"], reload_in_background=False))
         real = c.get
-        c.get = lambda url, **k: seen.append(url) or real(url, **k)
+        c.get = lambda url, **k: seen.append((url, k.get("params", {}).get("lat"))) or real(url, **k)
         return c
 
     monkeypatch.setattr(monitor.httpx, "Client", client)
     monkeypatch.setenv("GOTIME_MONITOR_KEY", key)
-    assert monitor.run("http://api") == 0
-    assert seen == ["/v1/ready", "/v1/conditions"] and pings[-1][:2] == ("GET", "https://hc.example/monitor")
+    assert monitor.run("http://api") == 0, pings
+    assert seen[0] == ("/v1/ready", None)
+    assert [lat for _, lat in seen[1:]] == [c["lat"] for c in showcase.cities().values()]  # all 11, in order
+    assert pings[-1][:2] == ("GET", "https://hc.example/monitor")
     clock["now"] = NOW + timedelta(hours=10)  # SMN 20 h old: degraded, still ready
     assert monitor.run("http://api") == 1
-    assert pings[-1][1].endswith("/fail") and b"smn_wrf degraded" in pings[-1][2]
+    assert pings[-1][1].endswith("/fail") and b"buenos_aires: smn_wrf degraded" in pings[-1][2]
 
 
-def test_no_prepare_jobs_in_guidance_mode(fake_steps, monkeypatch):
-    done, _, _ = fake_steps
-    monkeypatch.setenv("GOTIME_SERVING_MODE", "guidance")
-    prepare_jobs.tick(utc("2026-12-05 17:30"), utc("2026-12-05 17:30"))
-    assert done == [] and prepare_jobs.load_state() == {"jobs": {}}
+def test_monitor_names_the_failing_city():
+    data = {
+        "data": {
+            "sources": [
+                {"source": "smn_wrf", "status": "ok", "run_quality": "passed"},
+                {"source": "cams_global", "status": "unavailable", "reason": "stale"},
+                {"source": "era5", "status": "unavailable", "reason": "not_prepared"},
+            ]
+        },
+        "local_climate": {"status": "unavailable", "reason": "not_prepared"},
+    }
+    assert monitor.city_problems(data) == ["cams_global unavailable stale", "climate not_prepared"]

@@ -7,8 +7,9 @@ clean            retention: raw > 2 days deleted, live > 10 days moved to the ar
 read             print hourly rows for a location (for a quick look)
 prepare smn_wrf  download the newest 00z/12z SMN WRF run once and write the tiled Argentina store
 prepare cams_global  the newest CAMS global run for the Argentina box (+ CAMS land-sea mask, once)
-prepare climate  ERA5 climate cache for cities (--cities "Buenos Aires,Cordoba"; default: all in
-                 config/climate_cities.yaml); only cells not cached or not up to date are fetched
+prepare climate  ERA5 climate cache for cities (--cities "Buenos Aires,Cordoba"; default: all showcase
+                 cities in config/showcase_cities.yaml); only cells not cached or not up to date are
+                 fetched; --deadline ISO-time: no new cell after it (gotime-ops climate sets it)
 point LAT LON    weather, air quality and local climate for one GPS position now (SMN: prepared store)
 """
 
@@ -59,6 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--run", help="run time YYYYMMDDHH (00 or 12 UTC; default: newest complete run)")
     pr.add_argument("--cities", help="climate: comma-separated city names (default: all configured)")
     pr.add_argument("--ring", type=int, default=0, help="climate: also N rings of cells around each city")
+    pr.add_argument("--deadline", help="climate: UTC time (ISO); no new cell is started after it")
     pt = sub.add_parser("point")
     pt.add_argument("lat", type=float)
     pt.add_argument("lon", type=float)
@@ -93,7 +95,8 @@ def main(argv: list[str] | None = None) -> int:
         from . import climate
 
         names = [n for n in (args.cities or "").split(",") if n.strip()]
-        done = climate.prepare(names or None, ring=args.ring)
+        deadline = pd.Timestamp(args.deadline).tz_convert("UTC") if args.deadline else None
+        done = climate.prepare(names or None, ring=args.ring, deadline=deadline)
         print(f"climate: {len(done['stored'])} cell(s) stored, {len(done['cached'])} already cached")
     elif args.command == "prepare":
         from .sources import cams_global, smn_wrf

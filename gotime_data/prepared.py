@@ -78,14 +78,51 @@ def remove_old(source: str) -> None:
         log.info("%s: removed old prepared run %s", source, path.name)
 
 
-def passed(hours: int, variables: list[str]) -> dict:
-    """The quality record stored with a published run."""
+def passed(hours: int, variables: list[str], cities: list[str]) -> dict:
+    """The quality record stored with a published run: the hours, variables and showcase cities checked."""
     return {
         "status": "passed",
         "hours": hours,
         "variables": list(variables),
+        "cities": list(cities),
         "checked_utc": now_utc().isoformat(timespec="seconds"),
     }
+
+
+def hours_text(leads: list[int]) -> str:
+    """Leads as short ranges for a problem message: [3, 4, 5, 9] -> "3-5, 9"."""
+    parts, start = [], None
+    for k, lead in enumerate(leads):
+        if start is None:
+            start = lead
+        if k + 1 == len(leads) or leads[k + 1] != lead + 1:
+            parts.append(str(start) if start == lead else f"{start}-{lead}")
+            start = None
+    return ", ".join(parts)
+
+
+def recheck(source: str, check, mark_passed) -> list[str]:
+    """Check every run already on disk against the quality gate (scheduler start), newest first.
+
+    check(path) -> problems; mark_passed(path) writes the quality record of a run that passes. A run
+    that fails is removed and the rejection recorded, so an older passing run (if any) is served.
+    Returns one line per run for the log.
+    """
+    out = []
+    for path in reversed(runs(source)):
+        try:
+            problems = check(path)
+        except Exception as exc:  # an unreadable run fails the gate too
+            problems = [f"unreadable ({type(exc).__name__})"]
+        run = run_time(path)
+        if problems:
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+            record_attempt(source, run, ["recheck: " + p for p in problems])
+            out.append(f"{source} {path.name}: removed ({'; '.join(problems)[:300]})")
+        else:
+            mark_passed(path)
+            out.append(f"{source} {path.name}: passed")
+    return out
 
 
 def run_quality(path: Path) -> dict:

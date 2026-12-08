@@ -12,9 +12,10 @@ Cache: the percentiles of each ERA5 0.25 deg cell are kept in <root>/static/era5
 (keyed by the cell the ERA5 file reports, with the years and time zone used). The cell of a point is
 predicted by rounding to 0.25 deg.
 
-Who writes the cache: `gotime-data prepare climate` (prepare(): the cities in config/climate_cities.yaml,
-run by the scheduler on start and weekly; a cell is fetched again only when a new year has completed) and
-the command line point lookup (lookup()). The API only reads it (read_cached()): an uncached cell is
+Who writes the cache: `gotime-data prepare climate` (prepare(): the showcase cities in
+config/showcase_cities.yaml, run once at deploy and weekly by `gotime-ops climate`, outside the scheduler;
+a cell is fetched again only when a new year has completed) and the command line point lookup (lookup()).
+The API only reads it (read_cached()): an uncached cell is
 "not prepared", never a CDS request inside a request.
 """
 
@@ -26,9 +27,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import xarray as xr
-import yaml
 
-from .config import REPO_ROOT, raw_dir
+from . import showcase
+from .config import raw_dir
 from .convert import kelvin_to_celsius
 from .prepared import NotPrepared
 from .sources._common import ads_retrieve, now_utc
@@ -39,7 +40,6 @@ log = logging.getLogger(__name__)
 DATASET = "reanalysis-era5-single-levels-timeseries"
 YEARS = 20
 PERCENTILES = (75, 90, 99)
-CITIES_FILE = REPO_ROOT / "config" / "climate_cities.yaml"
 ATTRIBUTION = "Copernicus Climate Change Service (C3S), ERA5 hourly time series, CC BY 4.0"
 
 
@@ -162,27 +162,6 @@ def _fetch_and_store(lat: float, lon: float, tz: str, workdir: Path, now, cache:
 # ---- prepare: fill the cache for a list of cities (`gotime-data prepare climate`, scheduler weekly) ----
 
 
-def cities() -> dict[str, dict]:
-    """The cities in config/climate_cities.yaml: id -> {name, lat, lon}."""
-    return yaml.safe_load(CITIES_FILE.read_text())["cities"]
-
-
-def city_ids(names: list[str] | None) -> list[str]:
-    """City ids for names such as "Buenos Aires", "buenos_aires" or "Mar del Plata" (default: all cities)."""
-    known = cities()
-    if not names:
-        return list(known)
-    by_name = {_key(c["name"]): cid for cid, c in known.items()} | {_key(cid): cid for cid in known}
-    unknown = [n for n in names if _key(n) not in by_name]
-    if unknown:
-        raise ValueError(f"unknown cities: {', '.join(unknown)} (see {CITIES_FILE.name})")
-    return [by_name[_key(n)] for n in names]
-
-
-def _key(name: str) -> str:
-    return name.strip().lower().replace("-", " ").replace("_", " ")
-
-
 def cells_for(lat: float, lon: float, ring: int = 0) -> list[tuple[float, float]]:
     """The ERA5 cell of the point (rounded to 2 decimals, as the API does) and `ring` cells around it."""
     clat, clon = cell_of(round(lat, 2), round(lon, 2))
@@ -199,29 +178,30 @@ def is_current(cache: Path, cell_lat: float, cell_lon: float, tz: str, now=None)
     return entry.get("tz") == tz and entry.get("last_year") == years(now)[1]
 
 
-def prepare(names: list[str] | None = None, ring: int = 0, now=None) -> dict[str, list[str]]:
-    """Fetch every listed city's cell that is not cached (or not up to date) into the cache.
+def prepare(names: list[str] | None = None, ring: int = 0, now=None, deadline=None) -> dict[str, list[str]]:
+    """Fetch every listed showcase city's cell that is not cached (or not up to date) into the cache.
 
     One CDS request per cell, one at a time (about 1 min each). A cell that fails does not stop the
-    others; RuntimeError afterwards lists the failures, so a scheduled job retries only those.
+    others. With `deadline` (a UTC time) no new cell is started after it; those cells count as failed
+    ("budget"). RuntimeError afterwards lists the failures, so the next run retries only those.
     Returns {"stored": [...], "cached": [...]} as "city lat_lon".
     """
-    from .point import default_tz
-
     cache = cache_dir()
     done: dict[str, list[str]] = {"stored": [], "cached": [], "failed": []}
-    known = cities()
-    for cid in city_ids(names):
+    known = showcase.cities()
+    for cid in showcase.city_ids(names):
         city = known[cid]
-        tz = default_tz(city["lat"], city["lon"])
         for cell_lat, cell_lon in cells_for(city["lat"], city["lon"], ring):
             label = f"{cid} {cell_lat:.2f}_{cell_lon:.2f}"
-            if is_current(cache, cell_lat, cell_lon, tz, now):
+            if is_current(cache, cell_lat, cell_lon, showcase.TZ, now):
                 done["cached"].append(label)
+                continue
+            if deadline is not None and now_utc() >= deadline:
+                done["failed"].append(f"{label}: budget")
                 continue
             try:
                 with tempfile.TemporaryDirectory(prefix="gotime-climate-") as tmp:
-                    _fetch_and_store(cell_lat, cell_lon, tz, Path(tmp), now, cache)
+                    _fetch_and_store(cell_lat, cell_lon, showcase.TZ, Path(tmp), now, cache)
                 done["stored"].append(label)
                 log.info("climate: %s stored", label)
             except Exception as exc:
@@ -230,3 +210,10 @@ def prepare(names: list[str] | None = None, ring: int = 0, now=None) -> dict[str
     if done["failed"]:
         raise RuntimeError("climate cells failed: " + "; ".join(done["failed"]))
     return {"stored": done["stored"], "cached": done["cached"]}
+
+
+def missing_cities(cache: Path | None = None) -> list[str]:
+    """Showcase cities whose climate cell (at the API's rounded point) has no cache entry."""
+    cache = cache or cache_dir()
+    ids = showcase.city_ids()
+    return [cid for cid in ids if read_cache(cache, *showcase.point(cid), showcase.TZ) is None]

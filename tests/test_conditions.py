@@ -202,22 +202,49 @@ def test_rejected_newer_run_is_shown(stores, tmp_path, monkeypatch):
     assert "rejected_run" not in sources["smn_wrf"]
 
 
-def test_ready_in_conditions_mode_checks_the_prepared_stores(stores, tmp_path, monkeypatch):
+def test_ready_in_conditions_mode_checks_every_showcase_city(stores, tmp_path, monkeypatch):
     api = Api(tmp_path, monkeypatch, serving_mode="conditions")
+    r = api.client.get("/v1/ready")  # the `stores` fixture caches the climate of Buenos Aires only
+    assert r.status_code == 503 and r.json()["code"] == "data-unavailable"
+    detail = r.json()["detail"]
+    assert "climate not prepared for cordoba, rosario," in detail and "buenos_aires" not in detail
+    synthetic_climate_cache()  # every showcase city
     r = api.client.get("/v1/ready")
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["serving_mode"] == "conditions" and "snapshot_id" not in body  # no snapshot needed
-    assert body["prepared"]["smn_wrf"] == {"issue_time": "2026-12-05T12:00:00Z", "age_s": 23400}
-    api.now = datetime(2026, 12, 6, 13, tzinfo=UTC)  # SMN 25 h old: stale
+    assert body["prepared"]["smn_wrf"] == {
+        "issue_time": "2026-12-05T12:00:00Z",
+        "age_s": 23400,
+        "run_quality": "passed",
+    }
+    assert body["prepared"]["showcase_cities"] == 11
+    api.now = datetime(2026, 12, 6, 13, tzinfo=UTC)  # SMN 25 h old, CAMS 37 h: stale
     r = api.client.get("/v1/ready")
-    assert r.status_code == 503 and r.json()["code"] == "data-unavailable"
-    assert "smn_wrf" in r.json()["detail"] and r.headers["retry-after"]
+    assert r.status_code == 503 and r.headers["retry-after"]
+    assert "smn_wrf stale; cams_global stale" in r.json()["detail"]
+
+
+def test_ready_names_cities_a_run_was_not_checked_for(stores, tmp_path, monkeypatch):
+    """A run gated before a city was added to the list (or before the gate) does not count for it."""
+    import h5py
+
+    synthetic_climate_cache()
+    with h5py.File(prepared.runs("smn_wrf")[-1], "r+") as f:
+        record = json.loads(f.attrs["quality"])
+        f.attrs["quality"] = json.dumps(record | {"cities": ["buenos_aires", "cordoba"]})
+    (prepared.runs("cams_global")[-1] / "quality.json").unlink()
+    r = Api(tmp_path, monkeypatch, serving_mode="conditions").client.get("/v1/ready")
+    detail = r.json()["detail"]
+    assert r.status_code == 503
+    assert "smn_wrf run not checked for rosario, mendoza," in detail and "ushuaia" in detail
+    assert "cams_global run quality not_checked" in detail
 
 
 def test_ready_in_conditions_mode_without_stores(storage, tmp_path, monkeypatch):
     r = Api(tmp_path, monkeypatch, serving_mode="conditions").client.get("/v1/ready")
-    assert r.status_code == 503 and "not prepared" in r.json()["detail"]
+    assert r.status_code == 503
+    assert r.json()["detail"].startswith("Not ready for every showcase city: smn_wrf not prepared;")
 
 
 def test_serving_mode_decides_the_routes(stores, tmp_path, monkeypatch):

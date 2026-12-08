@@ -204,20 +204,27 @@ production; the live guidance engine plugs in later. It is an exception to secti
 snapshot, so it works without precompute.
 
 - **Reads only prepared data** (`gotime_data.point.lookup_prepared`): the SMN WRF and CAMS global stores and
-  the ERA5 climate cache, written by `gotime-data prepare smn_wrf | cams_global | climate` (the scheduler runs
-  them: `operations.md`). The API never downloads anything: no live SMN, CAMS, ECMWF or CDS request, no ECMWF
+  the ERA5 climate cache, written by `gotime-data prepare smn_wrf | cams_global` (scheduler) and
+  `gotime-ops climate` (its own container, outside the scheduler; `operations.md`). The API never downloads anything: no live SMN, CAMS, ECMWF or CDS request, no ECMWF
   fallback, no OpenAQ (internal only). The API is read-only for the climate cache: a point whose ERA5 cell
   is not prepared gets `local_climate` `unavailable` with `reason: not_prepared` at once (200).
-- **Quality gate:** a prepared SMN or CAMS run is published only when every hour and every required variable
-  has values; otherwise the previous run stays in use and the rejection is recorded
-  (`<root>/prepared/<source>/status.json`). Each available source reports `run_quality` (`passed`, or
+- **Showcase cities** (`config/showcase_cities.yaml`, 11 cities): the one list for the quality gate, the
+  climate cache, `/v1/ready` and the monitor. A city is checked where the API reads a request at its centre
+  (rounded to 2 decimals): the nearest SMN WRF point and the CAMS land cell.
+- **Quality gate (per city):** a prepared SMN or CAMS run is published only when it has every expected hour
+  and variable and each required variable has a value in every hour at every showcase city's point/cell
+  (a gap elsewhere does not block it); otherwise the previous run stays in use and the rejection is recorded
+  with city, variable and hours (`<root>/prepared/<source>/status.json`). Runs on disk are re-checked when
+  the scheduler starts. Each available source reports `run_quality` (`passed`, or
   `not_checked` for runs prepared before the gate) and `rejected_run` when a newer run was rejected.
 - **No ETag, no 304:** the answer depends on the clock and the stores, not on a snapshot.
   `Cache-Control: private, max-age=300`.
 - **Serving mode** (`serving_mode` in `config/serving.yaml`, or `GOTIME_SERVING_MODE`): `guidance` serves
   `/v1/guidance` and `/v1/coverage`, `conditions` serves `/v1/conditions`, `both` serves all; the others
-  answer 404. `/v1/ready` checks what the mode needs: a recent snapshot (guidance), both prepared stores
-  within their maximum age (conditions; else 503 `data-unavailable`), or both. The monitor follows the
+  answer 404. `/v1/ready` checks what the mode needs: a recent snapshot (guidance); in conditions mode, for
+  every showcase city, SMN and CAMS runs within their maximum age that passed the gate for that city, and a
+  climate cache entry (else 503 `data-unavailable`, the `detail` naming each missing source, check and
+  city); or both. The monitor follows the
   same setting.
 - **Status per source:** `unavailable` with `reason` `not_prepared` (no store), `stale` (SMN older than 24 h,
   CAMS older than 36 h, from the run time), `not_covered` or `error`; otherwise `ok`/`degraded` by data age
