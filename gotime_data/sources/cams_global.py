@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from .. import convert, grid, prepared
+from .. import convert, grid, prepared, showcase
 from ..config import locations, raw_dir
 from ..schema import ALTERNATIVE_SITE_SUFFIX, SITE_COLUMNS, Batch
 from ._common import (
@@ -231,9 +231,9 @@ def prepare(run: pd.Timestamp | None = None, now=None) -> Path:
     """Fetch one run for the Argentina box (surface + level 137) into the store. Returns its folder.
 
     Written to <run>.partial first and renamed only when both files pass the quality gate (check_run:
-    all MAX_LEAD + 1 hours, every required variable with values in every hour), so a half-done or
-    incomplete run is never read. A rejected run is deleted and recorded (prepared.QualityFailed);
-    the previous run stays in use. Keeps the newest run plus one spare.
+    all MAX_LEAD + 1 hours, every required variable with a value in every hour at each showcase city's
+    cell), so a half-done or incomplete run is never read. A rejected run is deleted and recorded
+    (prepared.QualityFailed); the previous run stays in use. Keeps the newest run plus one spare.
     """
     run = utc(run) if run is not None else latest_run(now)
     fetch_lsm(run)
@@ -256,11 +256,14 @@ def prepare(run: pd.Timestamp | None = None, now=None) -> Path:
         target = partial / f"{part}.nc"
         if not target.exists():
             ads_retrieve("ADS_URL", DATASET, base | extra, target)
-    problems = check_run(partial)
+    try:
+        problems = check_run(partial)
+    except (OSError, ValueError, KeyError) as exc:
+        problems = [f"unreadable ({type(exc).__name__})"]
     if problems:
         shutil.rmtree(partial)  # the next try downloads the run again
     prepared.gate(NAME, run, problems)
-    (partial / "quality.json").write_text(json.dumps(prepared.passed(MAX_LEAD + 1, STORE_VARS)))
+    mark_passed(partial)
     if folder.exists():
         shutil.rmtree(folder)
     os.replace(partial, folder)
@@ -272,29 +275,65 @@ def prepare(run: pd.Timestamp | None = None, now=None) -> Path:
 
 # Variable names in the ADS NetCDF files (requested as SURFACE_VARS and LEVEL_VARS).
 STORE_VARS = ["pm2p5", "pm10", "sp", "t2m", "no2", "go3"]
+PARTS = {"surface": STORE_VARS[:4], "level137": STORE_VARS[4:]}
 
 
 def check_run(folder: Path) -> list[str]:
-    """Quality gate for a downloaded run: all hours, required variables, values in every hour."""
+    """Quality gate for a run folder: all hours and variables in both files, and a value in every hour
+    of every variable at the cell the API reads for each showcase city (CAMS land cell)."""
     problems = []
-    for part, names in (("surface", STORE_VARS[:4]), ("level137", STORE_VARS[4:])):
-        try:
-            with xr.open_dataset(folder / f"{part}.nc") as ds:
-                hours = pd.to_datetime(np.asarray(ds["valid_time"].values).ravel()).unique()
-                if len(hours) != MAX_LEAD + 1:
-                    problems.append(f"{part}: {len(hours)} of {MAX_LEAD + 1} hours")
-                for name in names:
-                    if name not in ds:
-                        problems.append(f"{part}: {name} missing")
-                        continue
-                    values = np.asarray(ds[name].values, dtype="float64")
-                    per_hour = values.reshape(values.shape[0], -1) if values.ndim > 1 else values[:, None]
-                    empty = int((~np.isfinite(per_hour).any(axis=1)).sum())
-                    if empty:
-                        problems.append(f"{part}: {name} has no values in {empty} hour(s)")
-        except (OSError, ValueError, KeyError) as exc:
-            problems.append(f"{part}: unreadable ({type(exc).__name__})")
+    with (
+        xr.open_dataset(folder / "surface.nc") as sfc_all,
+        xr.open_dataset(folder / "level137.nc") as lev_all,
+        xr.open_dataset(static_lsm_file()) as lsm_all,
+    ):
+        files = {"surface": grid.lon_180(sfc_all), "level137": grid.lon_180(lev_all)}
+        for part, ds in files.items():
+            hours = pd.to_datetime(np.asarray(ds["valid_time"].values).ravel()).unique()
+            if len(hours) != MAX_LEAD + 1:
+                problems.append(f"{part}: {len(hours)} of {MAX_LEAD + 1} hours")
+            problems += [f"{part}: {name} missing" for name in PARTS[part] if name not in ds]
+        if problems:
+            return problems
+        for cid in showcase.city_ids():
+            loc = showcase.location(cid)
+            if not in_box(loc):
+                problems.append(f"{cid}: outside the prepared box")
+                continue
+            sfc, lev, share = near_with_mask(files["surface"], files["level137"], lsm_all, loc)
+            if sfc.latitude.size == 0 or sfc.longitude.size == 0:
+                problems.append(f"{cid}: no CAMS cell within {POINT_HALF_DEG} deg")
+                continue
+            cell = choose_cell(sfc.latitude.values, sfc.longitude.values, loc, None, share)
+            for part, ds in (("surface", sfc), ("level137", lev)):
+                for name in PARTS[part]:
+                    values = _at(ds, name, cell)
+                    bad = [h for h, v in enumerate(values.to_numpy()) if not np.isfinite(v)]
+                    if bad:
+                        hours = prepared.hours_text(bad)
+                        problems.append(f"{cid}: {name} missing in {len(bad)} hour(s), leads {hours}")
     return problems
+
+
+def mark_passed(folder: Path) -> None:
+    """Write the quality record of a run that passed the gate."""
+    record = prepared.passed(MAX_LEAD + 1, STORE_VARS, showcase.city_ids())
+    (folder / "quality.json").write_text(json.dumps(record))
+
+
+def in_box(loc: dict) -> bool:
+    lat_min, lat_max, lon_min, lon_max = BOX
+    return lat_min <= loc["lat"] <= lat_max and lon_min <= loc["lon"] <= lon_max
+
+
+def near_with_mask(sfc_all, lev_all, lsm_all, loc: dict):
+    """Surface and level-137 data within POINT_HALF_DEG of the location (longitudes -180..180), and the
+    CAMS land share of those cells. The same inputs for read_point and the quality gate."""
+    sfc = _near(sfc_all, loc).load()
+    lev = _near(lev_all, loc).load()
+    lsm = grid.lon_180(lsm_all["lsm"].squeeze(drop=True))
+    share = lsm.sel(latitude=sfc.latitude, longitude=sfc.longitude, method="nearest").values
+    return sfc, lev, share
 
 
 def _near(ds, loc: dict):
@@ -306,18 +345,14 @@ def _near(ds, loc: dict):
 def read_point(loc_id: str, loc: dict, now=None) -> Batch:
     """Rows for one location from the newest prepared run; land cell from the CAMS land-sea mask."""
     folder, run = prepared.newest(NAME, MAX_AGE, now)
-    lat_min, lat_max, lon_min, lon_max = BOX
-    if not (lat_min <= loc["lat"] <= lat_max and lon_min <= loc["lon"] <= lon_max):
+    if not in_box(loc):
         raise prepared.OutsideDomain("outside the prepared Argentina box")
     with (
         xr.open_dataset(folder / "surface.nc") as sfc_all,
         xr.open_dataset(folder / "level137.nc") as lev_all,
         xr.open_dataset(static_lsm_file()) as lsm_all,
     ):
-        sfc = _near(grid.lon_180(sfc_all), loc).load()
-        lev = _near(grid.lon_180(lev_all), loc).load()
-        lsm = grid.lon_180(lsm_all["lsm"].squeeze(drop=True))
-        share = lsm.sel(latitude=sfc.latitude, longitude=sfc.longitude, method="nearest").values
+        sfc, lev, share = near_with_mask(grid.lon_180(sfc_all), grid.lon_180(lev_all), lsm_all, loc)
         frames, sites = cell_rows_and_sites(sfc, lev, loc_id, loc, run, cams_lsm=share)
     hourly = pd.concat(frames, ignore_index=True)
     manifest = {"publish_time_utc": None, "fetched_time_utc": None, "missing_steps": []}

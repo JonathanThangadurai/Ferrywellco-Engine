@@ -1,29 +1,37 @@
 # Operations: running GOTime on the Hetzner server
 
-One server (4 GB RAM, 40 GB disk, Ubuntu 24.04), four containers from `docker-compose.yml`:
+One server (4 GB RAM, 40 GB disk, Ubuntu 24.04), five containers from `docker-compose.yml`:
 
 | container | what it does | memory limit |
 |---|---|---|
 | `api` | `gotime-api serve`, 1 uvicorn worker; serves the snapshot from memory and/or `/v1/conditions` from the prepared stores (serving mode) | 512 MB |
 | `scheduler` | fetch + ingest each forecast cycle when published, data quality check, precompute; hourly observations; daily retention (03:15 UTC) and backup (03:45 UTC); prepare jobs for `/v1/conditions` | 1.5 GB |
-| `monitor` | every 15 min: `/v1/ready`, then by serving mode one sandbox `/v1/guidance` and/or `/v1/conditions` (Buenos Aires) with the monitor key | 256 MB |
+| `climate` | ERA5 climate cache for the showcase cities, outside the scheduler: once at start, then Monday 04:00 UTC, each run with a hard 45 min budget (`gotime-ops climate --weekly`) | 384 MB |
+| `monitor` | every 15 min: `/v1/ready`, then by serving mode one sandbox `/v1/guidance` and/or `/v1/conditions` for every showcase city with the monitor key | 256 MB |
 | `caddy` | HTTPS (automatic certificates), reverse proxy for `/v1/*`, 8 KB request body limit | 128 MB |
 
-That is about 2.4 GB in limits, leaving about 1.6 GB for the OS and file cache. The scheduler runs one job
+That is about 2.8 GB in limits, leaving about 1.2 GB for the OS and file cache. The scheduler runs one job
 at a time, so its peak is the SMN WRF prepare (~690 MB) or the ECMWF decode (~570 MB).
 
 ## Serving mode
 
 `GOTIME_SERVING_MODE` in `/etc/gotime/gotime.env` (else `serving_mode` in `config/serving.yaml`, default
-`both`). The API and the monitor read the same variable.
+`both`). The API, the scheduler, the climate job and the monitor read the same variable.
+
+**Showcase cities:** `config/showcase_cities.yaml` (Buenos Aires, Cordoba, Rosario, Mendoza, La Plata, Mar del
+Plata, San Miguel de Tucuman, Salta, Neuquen, Bariloche, Ushuaia) is the one list used by the quality gate,
+the climate job, `/v1/ready` and the monitor. Each city is checked at the point the API uses for a request
+at its centre (coordinates rounded to 2 decimals).
 
 | mode | endpoints | `/v1/ready` is 200 when | monitor checks |
 |---|---|---|---|
 | `guidance` | `/v1/guidance`, `/v1/coverage` | a snapshot younger than 18 h is loaded | ready, coverage, one guidance |
-| `conditions` | `/v1/conditions` | SMN WRF (< 24 h) and CAMS global (< 36 h) prepared stores have a run | ready, `/v1/conditions` for Buenos Aires: both sources `ok` with `run_quality: passed`, no rejected run, local climate cached |
+| `conditions` | `/v1/conditions` | for every showcase city: an SMN WRF run (< 24 h) and a CAMS global run (< 36 h) that passed the quality gate for that city, and its climate cell is cached; otherwise 503 `data-unavailable` whose `detail` names each missing source, check and city | ready, then `/v1/conditions` (1 hour) for every showcase city one after another: both sources `ok` with `run_quality: passed`, no rejected run, local climate cached; the `/fail` reason names the city |
 | `both` | all | both conditions above | all of the above |
 
 Endpoints of the other mode answer 404. For the Argentina showcase, `conditions` is enough (no snapshot).
+The monitor makes 11 requests per run, within the default burst of 20 per key; more than about 19 showcase
+cities would need a higher burst for the monitor key.
 
 ## Why one API worker
 
@@ -65,30 +73,46 @@ in `gotime_ops/schedule.py`.
 ### Prepare jobs (`/v1/conditions`)
 
 Separate from the cycle jobs above (`gotime_ops/prepare_jobs.py`, state in
-`<storage root>/ops/prepare_state.json`). They run only in serving mode `conditions` or `both`:
+`<storage root>/ops/prepare_state.json`). They run only in serving mode `conditions` or `both`, and never
+wait on the CDS (the climate cache is its own container, below):
 
-| job | run | first try | retried until | what it does |
-|---|---|---|---|---|
-| `smn_wrf` | 00 / 12 | 05:00 / 17:00 | + 10 h | waits until the run's last hourly file is in the bucket, then `prepare smn_wrf` (~4 min, ~2.7 GB download) |
-| `cams_global` | 00 / 12 | 12:00 / 00:00 | + 10 h | `prepare cams_global` (~2.5 min, ADS queue) |
-| `climate` | - | when the scheduler starts, and Monday 04:00 | + 72 h | `prepare climate` for `config/climate_cities.yaml`; only cells not cached or older than the newest complete year are fetched (~1 min per cell) |
+| job | run | first try | retried until | what it does | heartbeat |
+|---|---|---|---|---|---|
+| `smn_wrf` | 00 / 12 | 05:00 / 17:00 | + 10 h | waits until the run's last hourly file is in the bucket, then `prepare smn_wrf` (~4 min, ~2.7 GB download) | `HC_PING_PREPARE_SMN` |
+| `cams_global` | 00 / 12 | 12:00 / 00:00 | + 10 h | `prepare cams_global` (~2.5 min, ADS queue) | `HC_PING_PREPARE_CAMS` |
 
 Each job goes `pending` -> `running` -> `succeeded` or `failed`. It is saved as `succeeded` only after all its
 steps have finished; a job left `running` by a restart is tried again. A failed attempt waits 10, 20, 40, then
-60 min before the next try. At the deadline the job is `failed` and `HC_PING_PREPARE` gets a `/fail` ping with
-the reason; each success pings `HC_PING_PREPARE`. A run already in the store (prepared by hand) counts as done.
+60 min before the next try. At the deadline the job is `failed` and its own heartbeat gets a `/fail` ping
+with the reason; each success pings the same check. A run already in the store (prepared by hand) counts
+as done.
 
-**Quality gate:** an SMN or CAMS run is published only when every hour and every required variable has
-values. Otherwise the previous run stays in use, the rejection is written to
-`<storage root>/prepared/<source>/status.json`, and the job retries (SMN downloads the run again).
-`/v1/conditions` shows the served run's `run_quality` and a newer `rejected_run`.
+**Quality gate (per showcase city):** an SMN or CAMS run is published only when it has every expected hour
+and variable, and every required variable has a value in every hour at the grid point (SMN) or land cell
+(CAMS) the API reads for each showcase city. A gap elsewhere in the field does not block a run. Otherwise
+the previous run stays in use, the rejection is written to `<storage root>/prepared/<source>/status.json`
+with the city, variable and hours (e.g. `salta: PP missing in 2 hour(s), leads 40-41`), and the job retries
+(SMN downloads the run again). `/v1/conditions` shows the served run's `run_quality` and a newer
+`rejected_run`.
+
+**On scheduler start** the runs already on disk are checked against the gate again (the city list may have
+changed): a run that fails is removed and recorded; a run that passes gets its quality record.
+
+### Climate cache (container `climate`)
+
+`gotime-ops climate --weekly` runs `gotime-data prepare climate` for every showcase city once when the
+container starts and then every Monday 04:00 UTC. Only cells that are missing or older than the newest
+complete year are fetched (~1 min per cell, CDS). Each run has a **hard budget of 45 min**: no new cell is
+started in its last 5 min, and the child process is killed when the budget is used up (cells already stored
+stay; the next run fetches the rest). `HC_PING_PREPARE_CLIMATE` gets a ping after each run (`/fail` with the
+reason). Last and next run: `<storage root>/ops/climate_state.json`.
 
 By hand (same commands as the jobs):
 ```
+docker compose run --rm climate gotime-ops climate            # one climate run now (deploy warm-up)
 docker compose exec scheduler gotime-data prepare smn_wrf
 docker compose exec scheduler gotime-data prepare cams_global
-docker compose exec scheduler gotime-data prepare climate --cities "Buenos Aires,Cordoba"
-docker compose exec scheduler cat /data/ops/prepare_state.json
+docker compose exec scheduler cat /data/ops/prepare_state.json /data/ops/climate_state.json
 ```
 
 ## First deployment, step by step
@@ -110,18 +134,22 @@ docker compose exec scheduler cat /data/ops/prepare_state.json
    chmod 700 /etc/gotime/keys
    ```
 7. **Environment:** `cp deploy/gotime.env.example /etc/gotime/gotime.env && chmod 600 /etc/gotime/gotime.env`.
-   Fill in the source keys, the four heartbeat URLs, `GOTIME_SERVING_MODE`, `GOTIME_DOMAIN` and `ACME_EMAIL`.
-8. **Heartbeats** (healthchecks.io), four checks:
+   Fill in the source keys, the heartbeat URLs, `GOTIME_SERVING_MODE` (`conditions` for the Argentina
+   showcase), `GOTIME_DOMAIN` and `ACME_EMAIL`.
+8. **Heartbeats** (healthchecks.io), one check each:
 
    | check | period | grace |
    |---|---|---|
    | ingest | 8 h | 3 h |
    | precompute | 8 h | 3 h |
    | monitor | 15 min | 10 min |
-   | prepare | 8 h | 4 h |
+   | prepare SMN | 12 h | 6 h |
+   | prepare CAMS | 12 h | 6 h |
+   | prepare climate | 7 days | 1 day |
 
-   The longest normal gap between ECMWF cycles is about 7 h (14:37 to 21:44 UTC); between prepare jobs about
-   7 h (05:00 SMN 00z to 12:00 CAMS 00z).
+   The longest normal gap between ECMWF cycles is about 7 h (14:37 to 21:44 UTC); each prepare job runs
+   twice a day, the climate job weekly. The scheduler's cycle jobs (ingest, precompute) still run in
+   conditions mode; their checks may stay unset for a showcase (pings are then skipped with a warning).
 9. **Build:** `docker compose build`.
 10. **First keys:** the monitor key and the partner's sandbox key. Each new key is written once to a file only root
     and uid 10001 can read:
@@ -133,8 +161,8 @@ docker compose exec scheduler cat /data/ops/prepare_state.json
     - Send the partner's key over a secure channel (not e-mail in plain text).
     - Then delete both `new_key_*.txt` files.
 11. **Start:** `docker compose up -d`. The scheduler fetches the newest cycle of each forecast at once, then
-    precomputes, then prepares the newest SMN WRF and CAMS global runs and the climate cells (first start
-    about 20 min). Follow it with `docker compose logs -f scheduler`. `/v1/ready` turns 200 once what the
+    precomputes, then prepares the newest SMN WRF and CAMS global runs; the `climate` container fetches
+    the climate cells (first start about 11 min). Follow it with `docker compose logs -f scheduler`. `/v1/ready` turns 200 once what the
     serving mode needs is there.
 12. **Check:** `curl https://<domain>/v1/ready`. Then run the Postman collection with the partner environment
     (`docs/postman/`) and a sandbox key; the "Sandbox" folder must pass.
@@ -174,10 +202,10 @@ by the old version, until the next precompute. To avoid the gap, run
 | monitor `/fail`: `/v1/ready 503 snapshot-unavailable` | no snapshot, or the newest is older than 18 h | see precompute; check disk space (`df -h`) |
 | monitor `/fail`: `/v1/guidance 503 data-unavailable` | the served forecast is older than the freshness limit | see ingest |
 | monitor `/fail`: `401` | the monitor key was revoked or mistyped | rotate the monitor key |
-| prepare `/fail`: `<source>\|<run> not prepared by ...` | an SMN WRF or CAMS global run did not arrive complete within its window (the reason says which step: `run published`, `prepare`, or `QualityFailed` with the problems) | `cat /data/ops/prepare_state.json` and `/data/prepared/<source>/status.json`; `/v1/conditions` keeps serving the previous run (`degraded`, later `unavailable`) |
-| prepare `/fail`: `climate\|... not prepared by ...` | ERA5 cells could not be fetched (CDS down or queue full) | `gotime-data prepare climate` by hand; check the CDS queue |
-| monitor `/fail`: `/v1/ready 503 data-unavailable` (conditions) | a prepared store is missing or too old | see the prepare alerts; run the prepare command by hand |
-| monitor `/fail`: `/v1/conditions: smn_wrf degraded` (or rejected, run quality) | the newest prepared run is older than 18 h (SMN) / 24 h (CAMS), or a newer run was rejected | see the prepare alerts |
+| prepare SMN / CAMS `/fail`: `<source>\|<run> not prepared by ...` | an SMN WRF or CAMS global run did not arrive complete within its window (the reason says which step: `run published`, `prepare`, or `QualityFailed` with city, variable and hours) | `cat /data/ops/prepare_state.json` and `/data/prepared/<source>/status.json`; `/v1/conditions` keeps serving the previous run (`degraded`, later `unavailable`) |
+| prepare climate `/fail`: `time budget ... used up` or `climate cells failed: ...` | ERA5 cells could not be fetched within 45 min (CDS slow, down or queue full) | `docker compose logs climate`; `docker compose run --rm climate gotime-ops climate`; check the CDS queue |
+| monitor `/fail`: `/v1/ready 503 data-unavailable` (conditions) | a source is missing, stale, not gated for a city, or a city's climate is not cached (the detail names it) | see the prepare alerts; run the prepare command by hand |
+| monitor `/fail`: `/v1/conditions: <city>: smn_wrf degraded` (or rejected, run quality, climate) | for that city the newest run is older than 18 h (SMN) / 24 h (CAMS), a newer run was rejected, or the climate is missing | see the prepare alerts |
 | monitor `/fail`: `request failed` or ping missing | the API or the monitor is down | `docker compose ps`, `docker compose logs api` |
 | GitHub issue "Source check failing: X" | the nightly live check of source X failed (access, key, licence or format change) | read the issue; it closes itself when the source passes again |
 | CI red on a pull request | lint, tests, contract, golden files, audit, Docker build or Newman failed | open the run; do not merge until green |
@@ -224,7 +252,7 @@ starts.
    ```
    uv run gotime-data prepare smn_wrf        # ~4 min, ~2.7 GB download, ~0.5 GB store
    uv run gotime-data prepare cams_global    # ~2.5 min (ADS queue), 8 MB
-   uv run gotime-data prepare climate        # 11 cities, ~1 min per new cell (CDS); then cached
+   uv run gotime-data prepare climate        # 11 showcase cities, ~1 min per new cell (CDS); then cached
    ```
 2. **Start the API** in conditions mode (no snapshot needed; `/v1/ready` checks the prepared stores):
    ```
@@ -254,6 +282,6 @@ Notes:
 - Cloudflare terminates TLS for the tunnel, so it sees full URLs, including the coordinates in the query
   string. Use test points (city centres), not people's real positions.
 - The API never fetches the climate itself: a point outside the prepared cities' cells gets
-  `local_climate` `unavailable` (`not_prepared`). Add a city to `config/climate_cities.yaml` and run
+  `local_climate` `unavailable` (`not_prepared`). Add a city to `config/showcase_cities.yaml` and run
   `prepare climate` to cover it.
 - Rate limits and key checks are the same as on the server; the request log (stdout) holds no coordinates.

@@ -1,7 +1,7 @@
 """Heartbeat pings (e.g. healthchecks.io), so a job that fails or stops running raises an alert.
 
 The URLs come from environment variables (HC_PING_INGEST, HC_PING_PRECOMPUTE, HC_PING_MONITOR,
-HC_PING_PREPARE). They act as
+HC_PING_PREPARE_SMN, HC_PING_PREPARE_CAMS, HC_PING_PREPARE_CLIMATE). They act as
 secrets: never logged, printed or committed. If a variable is unset the ping is skipped with a warning; a
 ping problem never fails the job itself.
 
@@ -16,7 +16,10 @@ import httpx
 from gotime_data.keys import load_keys
 
 INGEST, PRECOMPUTE, MONITOR = "HC_PING_INGEST", "HC_PING_PRECOMPUTE", "HC_PING_MONITOR"
-PREPARE = "HC_PING_PREPARE"  # prepare jobs for /v1/conditions (prepare_jobs.py)
+# Prepare jobs for /v1/conditions, one check each (a job pings only its own):
+PREPARE_SMN = "HC_PING_PREPARE_SMN"  # prepare_jobs.py, SMN WRF runs
+PREPARE_CAMS = "HC_PING_PREPARE_CAMS"  # prepare_jobs.py, CAMS global runs
+PREPARE_CLIMATE = "HC_PING_PREPARE_CLIMATE"  # climate_job.py, ERA5 climate cache
 log = logging.getLogger(__name__)
 
 

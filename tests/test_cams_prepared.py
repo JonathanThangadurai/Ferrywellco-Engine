@@ -11,6 +11,9 @@ from gotime_data.point import ad_hoc_location
 from gotime_data.schema import validate
 from gotime_data.sources import cams_global
 
+# The synthetic grids here cover Buenos Aires only, so the quality gate checks that one city.
+pytestmark = pytest.mark.usefixtures("showcase_ba")
+
 RUN = pd.Timestamp("2026-12-05T00:00", tz="UTC")
 BA = ad_hoc_location(-34.6037, -58.3816, "America/Argentina/Buenos_Aires")
 LATS = [-34.0, -34.4, -34.8, -35.2]  # descending, as the ADS sends them
@@ -123,6 +126,16 @@ def test_live_path_lines_up_model_level_longitudes(storage, ads, monkeypatch):
     assert len(no2) == cams_global.MAX_LEAD + 1 and no2.to_numpy() == pytest.approx(expected, rel=1e-5)
 
 
+def city_cell(ds):
+    """True at the Buenos Aires land cell (-34.4, -58.4) of the synthetic grid."""
+    return (ds["latitude"] == -34.4) & (ds["longitude"] == -58.4)
+
+
+def hours(ds, first: int, end: int):
+    """True for forecast steps first..end-1."""
+    return ds["forecast_period"].isin(ds["forecast_period"].values[first:end])
+
+
 @pytest.mark.parametrize(
     "damage, problem",
     [
@@ -130,7 +143,11 @@ def test_live_path_lines_up_model_level_longitudes(storage, ads, monkeypatch):
         (lambda ds: ds.drop_vars("pm10"), "surface: pm10 missing"),
         (
             lambda ds: ds.assign(t2m=ds["t2m"].where(ds["forecast_period"] != ds["forecast_period"][5])),
-            "surface: t2m has no values in 1 hour(s)",
+            "buenos_aires: t2m missing in 1 hour(s), leads 5",
+        ),
+        (  # only the Buenos Aires land cell (-34.4, -58.4) is empty, in hours 7-9; the rest is full
+            lambda ds: ds.assign(pm2p5=ds["pm2p5"].where(~(city_cell(ds) & hours(ds, 7, 10)))),
+            "buenos_aires: pm2p5 missing in 3 hour(s), leads 7-9",
         ),
     ],
 )
@@ -157,3 +174,21 @@ def test_quality_gate_keeps_the_previous_run(storage, ads, monkeypatch, damage, 
     monkeypatch.setattr(cams_global, "ads_retrieve", good)
     cams_global.prepare(newer)  # the next try downloads the run again and passes
     assert prepared.quality_report("cams_global") == {"run_quality": "passed"}
+
+
+def test_an_empty_cell_elsewhere_does_not_block_the_run(storage, ads, monkeypatch):
+    """The gate checks the cell chosen for each showcase city, not "any cell": a gap at the sea cell
+    (-34.8, -58.4) next to Buenos Aires is published."""
+    good = cams_global.ads_retrieve
+
+    def gap(url_name, dataset, request, target):
+        good(url_name, dataset, request, target)
+        if "model_level" not in request and request["variable"] != ["land_sea_mask"]:
+            with xr.open_dataset(target) as ds:
+                ds = ds.load()
+            sea = (ds["latitude"] == -34.8) & (ds["longitude"] == -58.4)
+            ds.assign(pm10=ds["pm10"].where(~sea)).to_netcdf(target)
+
+    monkeypatch.setattr(cams_global, "ads_retrieve", gap)
+    folder = cams_global.prepare(RUN)
+    assert prepared.run_quality(folder)["cities"] == ["buenos_aires"]

@@ -1,15 +1,19 @@
-"""Scheduler jobs that fill the prepared stores for GET /v1/conditions (Argentina test endpoint).
+"""Scheduler jobs that fill the prepared forecast stores for GET /v1/conditions (Argentina test endpoint).
 
     smn_wrf      00z/12z runs; first try PREPARE["smn_wrf"].delay after the run (the run is complete when
                  its last hourly file is in the bucket; 12z of 5 Dec 2026 was complete before 16:50 UTC)
     cams_global  00z/12z runs; first try 12 h after the run (as cams_global.READY_AFTER)
-    climate      once when the scheduler starts, then weekly (Monday 04:00 UTC): `prepare climate` for the
-                 cities in config/climate_cities.yaml; only missing or outdated cells are fetched
+
+The ERA5 climate cache is NOT prepared here: it needs the CDS, whose queue can take long, so it runs in its
+own process (`gotime-ops climate`, climate_job.py) and these jobs never wait on it.
 
 Each job goes pending -> running -> succeeded | failed. It is saved as succeeded only after all its steps
 have finished. A failed attempt goes back to pending with a retry time that doubles (BACKOFF_FIRST up to
-BACKOFF_MAX) until the job's deadline; then the job is failed and HC_PING_PREPARE gets a /fail ping with
-the reason. A success pings HC_PING_PREPARE too, so a scheduler that stops is noticed.
+BACKOFF_MAX) until the job's deadline; then the job is failed and its own heartbeat (HC_PING_PREPARE_SMN or
+HC_PING_PREPARE_CAMS) gets a /fail ping with the reason. A success pings the same check.
+
+On scheduler start, recheck_on_start() checks the runs already on disk against the quality gate (the
+showcase cities may have changed): a run that fails is removed and recorded.
 
 The jobs run only when the serving mode includes conditions (GOTIME_SERVING_MODE conditions or both);
 in guidance mode nothing reads the stores, so nothing is downloaded.
@@ -34,8 +38,7 @@ H, M = timedelta(hours=1), timedelta(minutes=1)
 BACKOFF_FIRST = 10 * M
 BACKOFF_MAX = 60 * M
 KEEP_JOBS = 50
-CLIMATE_WEEKLY = (0, 4)  # Monday (weekday 0), 04:00 UTC
-CLIMATE_WINDOW = 72 * H
+HEARTBEAT = {"smn_wrf": heartbeat.PREPARE_SMN, "cams_global": heartbeat.PREPARE_CAMS}
 
 
 @dataclass(frozen=True)
@@ -52,11 +55,11 @@ PREPARE = {
 
 @dataclass(frozen=True)
 class Job:
-    name: str  # smn_wrf | cams_global | climate
+    name: str  # smn_wrf | cams_global
     key: str
     start: datetime
     deadline: datetime
-    run: datetime | None = None
+    run: datetime
 
 
 # ---------------------------------------------------------------- which jobs exist
@@ -71,23 +74,6 @@ def forecast_job(name: str, now: datetime) -> Job:
     return Job(name, f"{name}|{run:%Y-%m-%dT%H}", start, start + fc.window, run)
 
 
-def weekly_climate_job(now: datetime) -> Job:
-    """The climate job of the current week (from Monday 04:00 UTC; before that, last week's)."""
-    day, hour = CLIMATE_WEEKLY
-    start = (now - timedelta(days=(now.weekday() - day) % 7)).replace(
-        hour=hour, minute=0, second=0, microsecond=0
-    )
-    if start > now:
-        start -= timedelta(days=7)
-    year, week, _ = start.isocalendar()
-    return Job("climate", f"climate|week-{year}-W{week:02d}", start, start + CLIMATE_WINDOW)
-
-
-def start_climate_job(started: datetime) -> Job:
-    """The climate job for one scheduler start."""
-    return Job("climate", f"climate|start-{started:%Y-%m-%dT%H:%M}", started, started + CLIMATE_WINDOW)
-
-
 # ---------------------------------------------------------------- the steps of each job
 
 
@@ -95,11 +81,8 @@ def steps(job: Job) -> list[tuple[str, Callable[[], object]]]:
     """(step name, function) in order. A step raises when it cannot finish (the job is retried)."""
     import pandas as pd
 
-    from gotime_data import climate
     from gotime_data.sources import cams_global, smn_wrf
 
-    if job.name == "climate":
-        return [("prepare climate", lambda: climate.prepare())]
     run = pd.Timestamp(job.run)
     if job.name == "smn_wrf":
 
@@ -113,8 +96,6 @@ def steps(job: Job) -> list[tuple[str, Callable[[], object]]]:
 
 def already_prepared(job: Job) -> bool:
     """A forecast run that is already in its store (e.g. prepared by hand) needs no work."""
-    if job.run is None:
-        return False
     from gotime_data import prepared
 
     return any(prepared.run_time(p) == job.run for p in prepared.runs(job.name))
@@ -175,7 +156,7 @@ def run_job(job: Job, now: datetime, state: dict) -> None:
         entry.update(status="succeeded", finished=now.isoformat(), step=None)
         entry.pop("next_try", None)
         log.info("prepare job %s succeeded", job.key)
-        heartbeat.ping(heartbeat.PREPARE)
+        heartbeat.ping(HEARTBEAT[job.name])
     save_state(state)
 
 
@@ -184,7 +165,7 @@ def fail_job(job: Job, state: dict) -> None:
     entry["status"] = "failed"
     reason = f"{job.key} not prepared by {job.deadline:%Y-%m-%d %H:%M} UTC ({entry.get('last_error', '')})"
     log.error(reason)
-    heartbeat.ping(heartbeat.PREPARE, ok=False, reason=reason)
+    heartbeat.ping(HEARTBEAT[job.name], ok=False, reason=reason)
     save_state(state)
 
 
@@ -203,7 +184,7 @@ def due(job: Job, now: datetime, entry: dict | None) -> str | None:
     return "run"  # pending and due, or "running" left over from a crash
 
 
-def tick(now: datetime, started: datetime | None = None) -> None:
+def tick(now: datetime) -> None:
     """Run every prepare job that is due now, one after another. Never raises."""
     from gotime_api.settings import load_settings
 
@@ -211,10 +192,7 @@ def tick(now: datetime, started: datetime | None = None) -> None:
         if not load_settings().serves_conditions:
             return
         state = load_state()
-        jobs = [forecast_job(name, now) for name in PREPARE] + [weekly_climate_job(now)]
-        if started is not None:
-            jobs.append(start_climate_job(started))
-        for job in jobs:
+        for job in [forecast_job(name, now) for name in PREPARE]:
             action = due(job, now, state["jobs"].get(job.key))
             if action == "run":
                 run_job(job, now, state)
@@ -225,3 +203,22 @@ def tick(now: datetime, started: datetime | None = None) -> None:
         save_state(state)
     except Exception:
         log.exception("prepare jobs tick failed")
+
+
+def recheck_on_start() -> list[str]:
+    """Check the prepared runs on disk against the quality gate (scheduler start). Never raises."""
+    from gotime_api.settings import load_settings
+    from gotime_data import prepared
+    from gotime_data.sources import cams_global, smn_wrf
+
+    out = []
+    try:
+        if not load_settings().serves_conditions:
+            return out
+        out += prepared.recheck("smn_wrf", smn_wrf.check_store, smn_wrf.mark_passed)
+        out += prepared.recheck("cams_global", cams_global.check_run, cams_global.mark_passed)
+        for line in out:
+            log.info("prepared store recheck: %s", line)
+    except Exception:
+        log.exception("prepared store recheck failed")
+    return out

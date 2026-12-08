@@ -34,7 +34,7 @@ import httpx
 import numpy as np
 import pandas as pd
 
-from .. import convert, grid, prepared
+from .. import convert, grid, prepared, showcase
 from ..config import raw_dir
 from ..prepared import NotPrepared, OutsideDomain, Stale  # noqa: F401 (re-exported)
 from ..schema import SITE_COLUMNS, Batch
@@ -106,8 +106,9 @@ def prepare(run: pd.Timestamp | None = None, now=None, max_lead: int = MAX_LEAD)
     (about 150 MB for 73 hours of the crop).
 
     Quality gate: the run is published only when all hourly files arrived with all VARIABLES and every
-    variable has values in every hour. Otherwise nothing is published (the previous run stays in use),
-    the rejection is recorded in status.json and prepared.QualityFailed is raised, so the scheduler retries.
+    variable has a value in every hour at the grid point of each showcase city (city_problems). Otherwise
+    nothing is published (the previous run stays in use), the rejection is recorded in status.json (which
+    city, variable and hours) and prepared.QualityFailed is raised, so the scheduler retries.
     """
     work = raw_dir() / NAME
     with httpx.Client(timeout=300, follow_redirects=True) as http:
@@ -152,23 +153,64 @@ def prepare(run: pd.Timestamp | None = None, now=None, max_lead: int = MAX_LEAD)
     return target
 
 
-def empty_hours(data: np.ndarray) -> list[int]:
-    """Indexes along the first axis (hours) where the field has no finite value at all."""
-    return [int(k) for k in np.where(~np.isfinite(data).reshape(len(data), -1).any(axis=1))[0]]
+def city_points(lat2d, lon2d) -> tuple[dict[str, tuple[int, int]], list[str]]:
+    """Grid indexes (y, x) of the point the API reads for each showcase city, and cities with no point."""
+    points, problems = {}, []
+    for cid in showcase.city_ids():
+        i, j, dist = nearest_point(lat2d, lon2d, *showcase.point(cid))
+        if dist > MAX_CELL_DISTANCE_KM:
+            problems.append(f"{cid}: no SMN WRF point within {MAX_CELL_DISTANCE_KM:.0f} km")
+        else:
+            points[cid] = (i, j)
+    return points, problems
+
+
+def city_problems(var: str, leads, points: dict, series) -> list[str]:
+    """One problem per showcase city whose point has no value in some hours; series(i, j) -> values."""
+    out = []
+    for cid, (i, j) in points.items():
+        bad = [int(leads[k]) for k in np.where(~np.isfinite(series(i, j)))[0]]
+        if bad:
+            out.append(f"{cid}: {var} missing in {len(bad)} hour(s), leads {prepared.hours_text(bad)}")
+    return out
+
+
+def check_store(path: Path) -> list[str]:
+    """The quality gate on a written store (re-check at scheduler start): all leads, every variable,
+    a value in every hour at each showcase city's point."""
+    with h5py.File(path, "r") as f:
+        leads = f["lead"][:]
+        problems = []
+        if leads.tolist() != list(range(MAX_LEAD + 1)):
+            problems.append(f"{len(leads)} of {MAX_LEAD + 1} hours")
+        points, outside = city_points(f["lat"][:], f["lon"][:])
+        problems += outside
+        for var in VARIABLES:
+            if var not in f:
+                problems.append(f"{var} missing")
+                continue
+            problems += city_problems(var, leads, points, lambda i, j, v=f[var]: v[:, i, j])
+    return problems
+
+
+def mark_passed(path: Path) -> None:
+    """Write the quality record into a store that passed the re-check."""
+    with h5py.File(path, "r+") as f:
+        f.attrs["quality"] = json.dumps(prepared.passed(len(f["lead"]), VARIABLES, showcase.city_ids()))
 
 
 def write_store(work, run, leads, ys, xs, lat, lon, downloaded) -> tuple[Path | None, list[str]]:
     """Assemble the per-hour crops into one tiled NetCDF, one variable at a time.
 
-    Returns (store file, []) when every variable has values in every hour; otherwise (None, problems)
-    and nothing is published.
+    Returns (store file, []) when every variable has a value in every hour at each showcase city's grid
+    point; otherwise (None, problems) and nothing is published.
     """
     target = store_path(run)
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_suffix(".nc.partial")
     ny, nx = lat.shape
     tile = (len(leads), min(TILE, ny), min(TILE, nx))
-    problems = []
+    points, problems = city_points(lat, lon)
     try:
         with h5py.File(partial, "w") as out:
             out.attrs.update(
@@ -191,13 +233,12 @@ def write_store(work, run, leads, ys, xs, lat, lon, downloaded) -> tuple[Path | 
                 for k, lead in enumerate(leads):
                     with np.load(work / f"{lead:03d}.npz") as z:
                         data[k] = z[var]
-                empty = empty_hours(data)
-                if empty:
-                    problems.append(f"{var}: no values in {len(empty)} hour(s), first lead {leads[empty[0]]}")
-                    continue
+                problems += city_problems(var, leads, points, lambda i, j, d=data: d[:, i, j])
+                if problems:
+                    continue  # this run is not published; keep checking to record every problem
                 out.create_dataset(var, data=data, chunks=tile, compression="gzip", compression_opts=4)
                 del data
-            out.attrs["quality"] = json.dumps(prepared.passed(len(leads), VARIABLES))
+            out.attrs["quality"] = json.dumps(prepared.passed(len(leads), VARIABLES, showcase.city_ids()))
         if problems:
             return None, problems
         os.replace(partial, target)  # a half-written or rejected run is never visible

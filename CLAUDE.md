@@ -84,17 +84,20 @@ Target server: Hetzner VPS, 4 GB RAM, 40 GB disk.
 - [x] Stage D3: Docker/compose/Caddy, `gotime_ops/` (scheduler, heartbeats, quality, monitor, backup, source
   checks), CI + nightly/weekly source checks, golden/property/e2e tests, docs. Merged (PR #1).
 - GitHub Actions secrets: KNMI_API_KEY, KNMI_EDR_API_KEY, COPERNICUS_KEY, OPENAQ_API_KEY; variables: ADS_URL, CDS_URL.
-  Heartbeats: HC_PING_INGEST/PRECOMPUTE/MONITOR/PREPARE (env; never log or commit).
+  Heartbeats: HC_PING_INGEST/PRECOMPUTE/MONITOR, HC_PING_PREPARE_SMN/CAMS/CLIMATE (env; never log or commit).
 - [x] Argentina point lookup: SMN prepared store, CAMS global, OpenAQ, ERA5; verified live 5 Dec 2026. Merged (PR #13).
 - [x] Argentina fast lookup: CAMS global prepared store with CAMS lsm, ERA5 climate cache, CAMS longitude fix.
   Merged (PR #14).
 - [x] API 0.2.0 `GET /v1/conditions` (Argentina test endpoint; prepared stores + climate cache only, no OpenAQ,
   no snapshot needed). Merged (PR #15). Public test via Cloudflare quick tunnel (docs/operations.md).
-- [ ] API 0.3.0, conditions operations (branch `conditions-ops`, PR open): `/v1/conditions` is a tester endpoint,
-  not production. API read-only for the climate cache (`gotime-data prepare climate`, cities in
-  `config/climate_cities.yaml`; uncached cell -> `not_prepared`). Scheduler prepare jobs (`gotime_ops/prepare_jobs.py`,
-  own state file, pending/running/succeeded/failed, backoff, HC_PING_PREPARE). Quality gate on prepared runs
-  (`run_quality`, `rejected_run`). Serving mode guidance|conditions|both (`GOTIME_SERVING_MODE`) for routes,
-  `/v1/ready` and the monitor. One API worker. Tests never read keys.env (conftest guard).
+- [x] API 0.3.0, conditions operations: API read-only for the climate cache; scheduler prepare jobs
+  (`gotime_ops/prepare_jobs.py`); quality gate (`run_quality`, `rejected_run`); serving mode
+  guidance|conditions|both (`GOTIME_SERVING_MODE`); one API worker; tests never read keys.env. Merged (PR #17).
+- [ ] Showcase gate (branch `showcase-gate`, PR open): one list `config/showcase_cities.yaml` (11 cities,
+  `gotime_data/showcase.py`) for gate, climate, ready and monitor. Gate per city: every hour and variable at
+  the SMN point / CAMS land cell the API reads for each city; failures name city/variable/hours; runs on disk
+  re-checked at scheduler start. Climate out of the scheduler: container `climate` (`gotime-ops climate
+  --weekly`, 45 min hard budget). Heartbeats per job: HC_PING_PREPARE_SMN/CAMS/CLIMATE. Conditions-mode
+  `/v1/ready` and the monitor check every showcase city. Showcase server deploy waits for this PR.
 - Later, separate branches: latest_complete_cycles fallback bug with the EEA fix; snapshot IDs and ETags on the
   guidance path; scheduler state model for the existing cycle jobs; off-server backups and release workflow.

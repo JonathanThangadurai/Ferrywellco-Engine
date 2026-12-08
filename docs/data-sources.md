@@ -230,11 +230,13 @@ humidity, wind and pollution). The chosen cell and the method are written to the
 Built 5 Dec 2026 as an on-demand lookup: give a GPS position, get the hourly metrics. SMN WRF and CAMS global
 are prepared beforehand once per run (`gotime-data prepare smn_wrf`, `gotime-data prepare cams_global`; the
 scheduler runs them twice a day, docs/operations.md). ERA5 percentiles are cached per cell: by
-`gotime-data prepare climate` for the cities in `config/climate_cities.yaml` (scheduler: on start and weekly),
+`gotime-data prepare climate` for the showcase cities in `config/showcase_cities.yaml` (container `climate`: on
+start and weekly, outside the scheduler),
 and by the command line point lookup after its first request. `GET /v1/conditions` only reads the cache.
 Quality gate (since 8 Dec 2026): an SMN or CAMS run is published only with every hour and every required
-variable; an incomplete run is rejected and recorded in `<root>/prepared/<source>/status.json`, and the
-previous run stays in use. OpenAQ is fetched live per lookup into a temporary folder.
+variable, each with a value in every hour at the point/cell the API reads for each showcase city; an
+incomplete run is rejected and recorded (city, variable, hours) in `<root>/prepared/<source>/status.json`,
+and the previous run stays in use. OpenAQ is fetched live per lookup into a temporary folder.
 Verified live on 5 Dec 2026 ([live, 5 Dec 2026] below).
 
 | Need | Source | Grid / reach | Role |

@@ -1,6 +1,10 @@
-# Cities whose ERA5 climate cell is prepared by `gotime-data prepare climate` (default: all of them).
-# lat/lon: city centre. The API serves the local climate only for cells prepared here; any other point
-# gets local_climate status "unavailable", reason "not_prepared".
+# Showcase cities (Argentina test endpoint GET /v1/conditions). The one list used by:
+#   - the quality gate: an SMN WRF or CAMS global run is published only when every hour and every
+#     required variable has a value at the grid point/cell chosen for each city below
+#   - `gotime-data prepare climate` (default): the ERA5 climate cell of each city
+#   - /v1/ready (serving mode conditions) and the monitor: every city must have fresh, gated forecast data
+#     and a climate cache entry
+# lat/lon: city centre; the API rounds request coordinates to 2 decimals, and so do the checks.
 
 cities:
   buenos_aires: {name: Buenos Aires, lat: -34.6037, lon: -58.3816}

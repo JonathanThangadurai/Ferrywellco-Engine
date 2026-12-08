@@ -1,8 +1,10 @@
-"""Command line: gotime-ops scheduler | monitor | quality <source> | backup | restore | source-check <source>
+"""Command line: gotime-ops scheduler | monitor | climate | quality | backup | restore | source-check
 
 scheduler            run the forecast schedule forever (fetch, ingest, quality, precompute; hourly
                      observations; daily clean and backup)
 monitor [--every S]  synthetic check of the running API; pings HC_PING_MONITOR
+climate [--weekly]   ERA5 climate cache for the showcase cities, with a hard time budget; --weekly: now,
+                     then every Monday 04:00 UTC (compose service `climate`); pings HC_PING_PREPARE_CLIMATE
 quality <source>     run the data quality checks for the newest cycle of a forecast source
 backup | restore     copy archive/, meta/ and climatology/ to or from GOTIME_BACKUP_TARGET
 source-check <src>   live access and format check of one source (prints OK/FAILED and a reason)
@@ -22,6 +24,9 @@ def main(argv: list[str] | None = None) -> int:
     mon = sub.add_parser("monitor")
     mon.add_argument("--url")
     mon.add_argument("--every", type=float, default=0, help="seconds between checks (0 = once)")
+    clim = sub.add_parser("climate")
+    clim.add_argument("--weekly", action="store_true", help="run now, then every Monday 04:00 UTC")
+    clim.add_argument("--budget-min", type=float, default=45, help="hard time budget per run (minutes)")
     sub.add_parser("quality").add_argument("source", choices=["ecmwf_ifs", "cams_eu", "cams_global"])
     sub.add_parser("backup")
     restore = sub.add_parser("restore")
@@ -40,6 +45,12 @@ def main(argv: list[str] | None = None) -> int:
         from .monitor import run
 
         return run(args.url, args.every)
+    elif args.command == "climate":
+        from datetime import timedelta
+
+        from .climate_job import run as run_climate
+
+        return run_climate(args.weekly, timedelta(minutes=args.budget_min))
     elif args.command == "quality":
         import pandas as pd
 

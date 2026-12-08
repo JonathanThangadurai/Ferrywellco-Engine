@@ -7,11 +7,14 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from gotime_data import prepared
+from gotime_data import prepared, showcase
 from gotime_data.config import only_location
 from gotime_data.point import ad_hoc_location
 from gotime_data.schema import validate
 from gotime_data.sources import smn_wrf
+
+# The synthetic grids here cover Buenos Aires only, so the quality gate checks that one city.
+pytestmark = pytest.mark.usefixtures("showcase_ba")
 
 RUN = pd.Timestamp("2026-12-05T12:00", tz="UTC")
 LEADS = 3
@@ -19,10 +22,11 @@ POINT = (-34.60, -58.39)  # Buenos Aires (grid point -34.60, -58.40)
 BA = ad_hoc_location(*POINT, "America/Argentina/Buenos_Aires")
 
 
-def fake_file(lead: int, empty_t2: bool = False) -> bytes:
+def fake_file(lead: int, empty_t2: str | None = None) -> bytes:
     """A small file shaped like an SMN hourly file: time x y x x, 2-D lat/lon, one chunk per field.
 
-    empty_t2: T2 has no values at all in this hour (fill values only), for the quality gate.
+    empty_t2 (quality gate): "all" - T2 has no value anywhere in this hour; "city" - no value only at the
+    Buenos Aires point, the rest of the field is full; "other" - no value at another point only.
     """
     y, x = np.arange(20), np.arange(15)
     lat = -35.0 + 0.04 * y[:, None] + 0.0 * x[None, :]
@@ -45,8 +49,14 @@ def fake_file(lead: int, empty_t2: bool = False) -> bytes:
     )
     ds["T2"][0, 10, 10] = 30 + lead  # the point nearest to Buenos Aires gets its own value
     ds["HR2"][0, 10, 10] = 104 if lead == 2 else 60  # SMN sometimes gives RH above 100 %
-    if empty_t2:
+    if empty_t2 == "all":
         ds["T2"][:] = np.nan
+    elif empty_t2 == "city":  # the point the gate (and the API) uses for Buenos Aires
+        f32 = lat.astype("float32"), lon.astype("float32")  # as stored, so a tie resolves the same way
+        i, j, _ = smn_wrf.nearest_point(*f32, *showcase.point("buenos_aires"))
+        ds["T2"][0, i, j] = np.nan
+    elif empty_t2 == "other":
+        ds["T2"][0, 2, 3] = np.nan
     return bytes(ds.to_netcdf(engine="h5netcdf"))
 
 
@@ -55,10 +65,10 @@ def bucket(monkeypatch):
     """Serve fake files for RUN (and other runs added by tests); record the requests."""
     files = {}
 
-    def add_run(run, leads=range(LEADS + 1), skip=(), empty_t2=()):
+    def add_run(run, leads=range(LEADS + 1), skip=(), empty_t2=(), how="all"):
         for lead in leads:
             if lead not in skip:
-                files[smn_wrf.file_path(run, lead)] = fake_file(lead, lead in empty_t2)
+                files[smn_wrf.file_path(run, lead)] = fake_file(lead, how if lead in empty_t2 else None)
         files[smn_wrf.file_path(run, smn_wrf.MAX_LEAD)] = fake_file(LEADS)  # the run counts as complete
 
     seen = []
@@ -145,9 +155,26 @@ def test_a_published_run_records_that_it_passed(storage, bucket):
     assert prepared.quality_report("smn_wrf") == {"run_quality": "passed"}
 
 
+def test_an_empty_point_elsewhere_does_not_block_the_run(storage, bucket):
+    """The gate checks the showcase cities' points, not "any cell": a gap at another point is published."""
+    add_run, _ = bucket
+    newer = RUN + pd.Timedelta(hours=12)
+    add_run(newer, empty_t2=(1, 2), how="other")
+    assert prepare(newer) == smn_wrf.store_path(newer)
+    quality = prepared.run_quality(smn_wrf.store_path(newer))
+    assert quality["status"] == "passed" and quality["cities"] == ["buenos_aires"]
+
+
 @pytest.mark.parametrize(
     "broken, problem",
-    [({"skip": (1,)}, "1 of 4 hourly files missing"), ({"empty_t2": (2,)}, "T2: no values in 1 hour(s)")],
+    [
+        ({"skip": (1,)}, "1 of 4 hourly files missing"),
+        ({"empty_t2": (2,)}, "buenos_aires: T2 missing in 1 hour(s), leads 2"),
+        (
+            {"empty_t2": (2, 3), "how": "city"},
+            "buenos_aires: T2 missing in 2 hour(s), leads 2-3",
+        ),  # rest full
+    ],
 )
 def test_quality_gate_keeps_the_previous_run(storage, bucket, broken, problem):
     """An incomplete run is not published: the previous run stays in use and the rejection is recorded."""

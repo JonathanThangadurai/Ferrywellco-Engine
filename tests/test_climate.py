@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from gotime_data import climate
+from gotime_data import climate, showcase
 
 
 def test_warm_season_follows_the_hemisphere():
@@ -67,16 +67,37 @@ def test_read_cached_never_requests(tmp_path, monkeypatch):
         climate.read_cached(-34.6037, -58.3816, "America/Argentina/Buenos_Aires", cache=tmp_path)
 
 
-def test_default_cities_and_names():
-    ids = climate.city_ids(None)
+def test_one_showcase_list_and_names():
+    ids = showcase.city_ids()
     assert len(ids) == 11 and ids[0] == "buenos_aires" and "ushuaia" in ids
-    assert climate.city_ids(["Buenos Aires", "mar_del_plata", " San Miguel de Tucuman"]) == [
+    assert showcase.city_ids(["Buenos Aires", "mar_del_plata", " San Miguel de Tucuman"]) == [
         "buenos_aires",
         "mar_del_plata",
         "san_miguel_de_tucuman",
     ]
     with pytest.raises(ValueError, match="unknown cities: Atlantis"):
-        climate.city_ids(["Atlantis"])
+        showcase.city_ids(["Atlantis"])
+    assert showcase.point("buenos_aires") == (-34.6, -58.38)  # as the API rounds a request
+
+
+def test_missing_cities_lists_uncached_cells(storage):
+    from tests.api_support import synthetic_climate_cache
+
+    assert climate.missing_cities() == showcase.city_ids()
+    salta = showcase.cities()["salta"]
+    synthetic_climate_cache([(salta["lat"], salta["lon"])])
+    assert "salta" not in climate.missing_cities() and len(climate.missing_cities()) == 10
+    synthetic_climate_cache()  # every showcase city
+    assert climate.missing_cities() == []
+
+
+def test_prepare_stops_starting_cells_at_the_deadline(storage, monkeypatch):
+    calls = []
+    monkeypatch.setattr(climate, "_fetch_and_store", lambda *a: calls.append(a))
+    past = pd.Timestamp("2026-01-01", tz="UTC")
+    with pytest.raises(RuntimeError, match="buenos_aires -34.50_-58.50: budget"):
+        climate.prepare(["Buenos Aires", "Cordoba"], deadline=past)
+    assert calls == []  # no CDS request after the deadline
 
 
 def test_cells_for_a_city_and_a_ring():

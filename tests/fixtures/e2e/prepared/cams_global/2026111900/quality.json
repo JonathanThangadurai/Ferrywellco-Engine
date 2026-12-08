@@ -1,1 +1,1 @@
-{"status": "passed", "hours": 121, "synthetic": true}
+{"status": "passed", "hours": 121, "cities": ["buenos_aires", "cordoba", "rosario", "mendoza", "la_plata", "mar_del_plata", "san_miguel_de_tucuman", "salta", "neuquen", "bariloche", "ushuaia"], "synthetic": true}

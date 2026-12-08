@@ -14,7 +14,7 @@ from datetime import datetime
 
 import pandas as pd
 
-from gotime_data import grid, prepared
+from gotime_data import climate, grid, prepared, showcase
 from gotime_data.point import AIR, WEATHER, in_argentina, lookup_prepared
 from gotime_data.sources import cams_global, smn_wrf
 
@@ -187,19 +187,38 @@ def local_climate(clim: dict, state: str | None) -> dict:
 
 
 def prepared_ready(now: datetime) -> dict:
-    """/v1/ready in conditions mode: every forecast store has a run within its maximum age, else 503."""
-    out = {}
+    """/v1/ready in conditions mode: every showcase city can be served, else 503 naming what is missing.
+
+    Per forecast source: the newest run is within its maximum age, passed the quality gate, and the gate
+    covered every current showcase city (config/showcase_cities.yaml). Climate: every city's ERA5 cell is
+    in the cache.
+    """
+    cities = showcase.city_ids()
+    out, missing = {}, []
     for source, max_age in (("smn_wrf", smn_wrf.MAX_AGE), ("cams_global", cams_global.MAX_AGE)):
         try:
-            _, run = prepared.newest(source, max_age, now)
+            path, run = prepared.newest(source, max_age, now)
         except (prepared.NotPrepared, prepared.Stale) as exc:
-            reason = _reason(str(exc)).replace("_", " ")
-            raise Problem(
-                503,
-                "data-unavailable",
-                detail=f"Prepared store {source}: {reason}.",
-                headers={"Retry-After": "300"},
-            ) from None
+            missing.append(f"{source} {_reason(str(exc)).replace('_', ' ')}")
+            continue
+        quality = prepared.run_quality(path)
+        if quality.get("status") != "passed":
+            missing.append(f"{source} run quality {quality.get('status')}")
+        elif unchecked := [c for c in cities if c not in quality.get("cities", [])]:
+            missing.append(f"{source} run not checked for {', '.join(unchecked)}")
         age = (pd.Timestamp(now) - run).total_seconds()
-        out[source] = {"issue_time": run.isoformat().replace("+00:00", "Z"), "age_s": int(max(age, 0))}
-    return out
+        out[source] = {
+            "issue_time": run.isoformat().replace("+00:00", "Z"),
+            "age_s": int(max(age, 0)),
+            "run_quality": quality.get("status", "not_checked"),
+        }
+    if no_climate := climate.missing_cities():
+        missing.append(f"climate not prepared for {', '.join(no_climate)}")
+    if missing:
+        raise Problem(
+            503,
+            "data-unavailable",
+            detail="Not ready for every showcase city: " + "; ".join(missing) + ".",
+            headers={"Retry-After": "300"},
+        )
+    return out | {"showcase_cities": len(cities)}
