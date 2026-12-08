@@ -1,4 +1,4 @@
-# GOTime API: partner guide (sandbox, version 0.2.0)
+# GOTime API: partner guide (sandbox, version 0.3.0)
 
 > **Draft.** Request and response fields are still to agree with the partner (`openapi.yaml`; open questions: partner
 > integration). In the sandbox every answer is a **synthetic example, not guidance**: `mode` is
@@ -102,8 +102,11 @@ Authorization: Bearer gt_...
 - `lat`, `lon` (required): rounded to 2 decimals on arrival, like every point. `hours` (optional): 1-72,
   default 72, counted from the current hour.
 - Covered: mainland Argentina (lat -55.1 to -21.7, lon -73.6 to -53.6). Elsewhere: `422 not-covered`.
-- **Speed:** normally well under a second. The first request in a new ~25 km climate cell can take 30-40 s
-  (the local climate is fetched once, then kept).
+- **Speed:** normally well under a second. Nothing is downloaded during a request.
+- **Local climate** is prepared for the ERA5 cell (~25 km) of each of these cities: Buenos Aires, Cordoba,
+  Rosario, Mendoza, La Plata, Mar del Plata, San Miguel de Tucuman, Salta, Neuquen, Bariloche and Ushuaia.
+  Elsewhere `local_climate` is `{"status": "unavailable", "reason": "not_prepared"}`; the forecast is
+  still returned.
 
 Response (shortened):
 
@@ -122,8 +125,10 @@ Response (shortened):
                     "t2m_c_daily_mean_p75": 24.9, "t2m_c_daily_mean_p90": 26.5, "t2m_c_daily_mean_p99": 29.3, "…": "…"},
   "pollen": {"status": "not_assessed"},
   "data": {"status": "ok",
-           "sources": [{"source": "smn_wrf", "status": "ok", "issue_time": "2026-12-05T12:00:00Z", "forecast_age_h": 8.0},
-                       {"source": "cams_global", "status": "ok", "issue_time": "2026-12-05T00:00:00Z", "forecast_age_h": 20.0},
+           "sources": [{"source": "smn_wrf", "status": "ok", "issue_time": "2026-12-05T12:00:00Z", "forecast_age_h": 8.0,
+                        "run_quality": "passed"},
+                       {"source": "cams_global", "status": "ok", "issue_time": "2026-12-05T00:00:00Z", "forecast_age_h": 20.0,
+                        "run_quality": "passed"},
                        {"source": "era5", "status": "ok"}],
            "attribution": ["Servicio Meteorologico Nacional (SMN-Arg), WRF deterministic forecast, modified (CC BY 2.5 AR)", "…"]}
 }
@@ -139,6 +144,11 @@ Response (shortened):
   can have weather `null` and air quality filled.
 - **Source status:** `ok`, `degraded` (older forecast) or `unavailable` with a `reason`: `not_prepared` or
   `stale` (our side is not up to date; retry later), `not_covered`, `error`. `data.status` is the worst one.
+- **Run quality:** a forecast run is used only when it arrived complete (every hour, every variable):
+  `run_quality: "passed"`. When a newer run arrived incomplete, the previous run is used and
+  `rejected_run` gives its time and the problems.
+- **No caching validators:** `/v1/conditions` sends no `ETag` and never answers 304; `Cache-Control` allows
+  a private cache for 5 minutes.
 - **Pollen** is not assessed in Argentina.
 - Air quality comes from a ~40 km model grid, so it describes the area, not the street.
 

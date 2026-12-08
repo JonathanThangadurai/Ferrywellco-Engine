@@ -98,8 +98,8 @@ manifest, because the age grows while the snapshot is served. Thresholds are in 
 
 ## 5. Scaling path
 
-1. **Now:** one VPS (4 GB), `docker-compose.yml`. Caddy terminates HTTPS and proxies to the API container (2
-   uvicorn workers). The scheduler container runs ingest and precompute per forecast cycle; storage is local
+1. **Now:** one VPS (4 GB), `docker-compose.yml`. Caddy terminates HTTPS and proxies to the API container (1
+   uvicorn worker; why: `operations.md`). The scheduler container runs ingest and precompute per forecast cycle; storage is local
    disk (`docs/operations.md`).
 2. **More traffic:** run more API copies (processes or containers) behind Caddy. They are stateless and each
    loads the snapshot. Rate limits are per copy at first (limit ÷ copies); later they move to a shared counter
@@ -172,6 +172,8 @@ manifest, because the age grows while the snapshot is served. Thresholds are in 
 | situation | behaviour |
 |---|---|
 | no snapshot at start-up | `/v1/ready` 503; guidance 503 `snapshot-unavailable`; `/v1/health` 200 (process alive) |
+| conditions mode: a prepared store missing or stale | `/v1/ready` 503 `data-unavailable`; `/v1/conditions` 200 with that source `unavailable` |
+| a prepared run arrives incomplete | not published; the previous run is served with `rejected_run`; the scheduler retries |
 | new snapshot broken or missing files | keep serving the old one; error log |
 | precompute or ingest fails | old snapshot keeps serving; freshness moves to `degraded`, then 503 `data-unavailable` |
 | storage unreachable | keep the in-memory snapshot; reload retried every 30 s |
@@ -194,17 +196,29 @@ never echo input values.
 
 Open questions: health engine (`engine-interface.md`) and partner integration (`partner-guide.md`).
 
-## 11. Conditions endpoint (Argentina test, API 0.2.0)
+## 11. Conditions endpoint (Argentina test, API 0.2.0; changed in 0.3.0)
 
 `GET /v1/conditions?lat=&lon=&hours=` lets an external tester see the data behind guidance for one point in
-mainland Argentina (`openapi.yaml`, `partner-guide.md`). It is an exception to section 1: it does not use the
+mainland Argentina (`openapi.yaml`, `partner-guide.md`). It is a tester endpoint for the showcase, not
+production; the live guidance engine plugs in later. It is an exception to section 1: it does not use the
 snapshot, so it works without precompute.
 
-- **Reads only prepared data** (`gotime_data.point.lookup_prepared`): the SMN WRF and CAMS global stores made
-  by `gotime-data prepare smn_wrf | cams_global` and the ERA5 climate cache. It never starts a forecast
-  download (no live SMN, CAMS or ECMWF request, no ECMWF fallback) and never uses OpenAQ (internal only).
-  The one download: a climate cell that is not cached yet is fetched once (30-40 s, one CDS request at a
-  time per process) and cached; the request waits for it.
+- **Reads only prepared data** (`gotime_data.point.lookup_prepared`): the SMN WRF and CAMS global stores and
+  the ERA5 climate cache, written by `gotime-data prepare smn_wrf | cams_global | climate` (the scheduler runs
+  them: `operations.md`). The API never downloads anything: no live SMN, CAMS, ECMWF or CDS request, no ECMWF
+  fallback, no OpenAQ (internal only). The API is read-only for the climate cache: a point whose ERA5 cell
+  is not prepared gets `local_climate` `unavailable` with `reason: not_prepared` at once (200).
+- **Quality gate:** a prepared SMN or CAMS run is published only when every hour and every required variable
+  has values; otherwise the previous run stays in use and the rejection is recorded
+  (`<root>/prepared/<source>/status.json`). Each available source reports `run_quality` (`passed`, or
+  `not_checked` for runs prepared before the gate) and `rejected_run` when a newer run was rejected.
+- **No ETag, no 304:** the answer depends on the clock and the stores, not on a snapshot.
+  `Cache-Control: private, max-age=300`.
+- **Serving mode** (`serving_mode` in `config/serving.yaml`, or `GOTIME_SERVING_MODE`): `guidance` serves
+  `/v1/guidance` and `/v1/coverage`, `conditions` serves `/v1/conditions`, `both` serves all; the others
+  answer 404. `/v1/ready` checks what the mode needs: a recent snapshot (guidance), both prepared stores
+  within their maximum age (conditions; else 503 `data-unavailable`), or both. The monitor follows the
+  same setting.
 - **Status per source:** `unavailable` with `reason` `not_prepared` (no store), `stale` (SMN older than 24 h,
   CAMS older than 36 h, from the run time), `not_covered` or `error`; otherwise `ok`/`degraded` by data age
   with `freshness_h` in `config/serving.yaml` (SMN ok up to 18 h, CAMS global up to 24 h). An unavailable source

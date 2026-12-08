@@ -16,7 +16,7 @@ from gotime_api.settings import load_settings
 from gotime_engine import SandboxEngine
 from gotime_engine import snapshot as snapshot_files
 from gotime_engine.precompute import run as precompute_run
-from gotime_ops import backup, heartbeat, monitor, quality, schedule, scheduler
+from gotime_ops import backup, heartbeat, monitor, prepare_jobs, quality, schedule, scheduler
 from tests.api_support import write_forecast
 
 
@@ -195,6 +195,7 @@ def test_scheduler_ingests_checks_and_precomputes(storage, monkeypatch, pings):
     monkeypatch.setattr(scheduler, "SOURCES", {n: FakeSource(n) for n in ("ecmwf", "cams_eu", "cams_global")})
     monkeypatch.setattr(scheduler, "ingest", lambda name: 0)
     monkeypatch.setattr(scheduler, "run_slot_jobs", lambda now, state: None)
+    monkeypatch.setattr(scheduler.prepare_jobs, "tick", lambda now, started=None: None)  # tested below
 
     scheduler.tick(utc("2026-11-19 09:50"))
     state = scheduler.load_state()
@@ -294,3 +295,157 @@ def test_source_check_reason_is_one_line(storage, monkeypatch):
     ok, reason = source_check.check("broken")
     assert not ok
     assert reason == "ValueError: did not find a match in any backend, see: https://example.org"
+
+
+# ---------------------------------------------------------------- prepare jobs (/v1/conditions)
+
+
+def test_prepare_jobs_follow_the_runs():
+    smn = prepare_jobs.forecast_job("smn_wrf", utc("2026-12-05 16:59"))
+    assert (smn.key, smn.start, smn.deadline) == (
+        "smn_wrf|2026-12-05T00",
+        utc("2026-12-05 05:00"),
+        utc("2026-12-05 15:00"),
+    )
+    assert prepare_jobs.forecast_job("smn_wrf", utc("2026-12-05 17:00")).key == "smn_wrf|2026-12-05T12"
+    assert (
+        prepare_jobs.forecast_job("cams_global", utc("2026-12-06 00:10")).key == "cams_global|2026-12-05T12"
+    )
+    assert (
+        prepare_jobs.forecast_job("cams_global", utc("2026-12-05 11:59")).key == "cams_global|2026-12-04T12"
+    )
+    week = prepare_jobs.weekly_climate_job(utc("2026-12-08 10:00"))  # Tuesday
+    assert (week.key, week.start) == ("climate|week-2026-W50", utc("2026-12-07 04:00"))
+    assert prepare_jobs.weekly_climate_job(utc("2026-12-07 03:59")).key == "climate|week-2026-W49"
+
+
+def test_backoff_doubles_up_to_an_hour():
+    assert [prepare_jobs.backoff(n) for n in (1, 2, 3, 4, 5)] == [
+        timedelta(minutes=m) for m in (10, 20, 40, 60, 60)
+    ]
+
+
+@pytest.fixture
+def fake_steps(storage, monkeypatch, pings):
+    """Replace the real prepare steps (network) by recorded fakes; `fail` names steps that raise."""
+    monkeypatch.setenv(heartbeat.PREPARE, "https://hc.example/prepare")
+    done, fail, states = [], set(), []
+
+    def steps(job):
+        def step(name):
+            def run():
+                states.append(prepare_jobs.load_state()["jobs"][job.key]["status"])  # saved before the steps
+                if (job.name, name) in fail:
+                    raise RuntimeError(f"{name} broke")
+                done.append((job.key, name))
+
+            return run
+
+        names = ["run published", "prepare"] if job.name == "smn_wrf" else ["prepare"]
+        return [(n, step(n)) for n in names]
+
+    monkeypatch.setattr(prepare_jobs, "steps", steps)
+    return done, fail, states
+
+
+def test_prepare_job_states_retries_and_deadline(fake_steps, pings):
+    done, fail, states = fake_steps
+    fail.add(("smn_wrf", "prepare"))
+    t = utc("2026-12-05 17:30")  # SMN 12z due (17:00), CAMS 00z due (12:00); weekly climate past its window
+    prepare_jobs.tick(t)
+    jobs = prepare_jobs.load_state()["jobs"]
+    assert states == ["running"] * 3  # each job is saved as running before its steps
+    assert jobs["cams_global|2026-12-05T00"]["status"] == "succeeded"
+    smn = jobs["smn_wrf|2026-12-05T12"]
+    assert (
+        smn["status"] == "pending" and smn["attempts"] == 1 and "prepare: RuntimeError" in smn["last_error"]
+    )
+    assert smn["next_try"] == "2026-12-05T17:40:00+00:00"  # first backoff 10 min
+    assert ("smn_wrf|2026-12-05T12", "run published") in done  # the first step finished, the job did not
+    assert "climate|week-2026-W49" not in jobs  # never tried within its window: not run late, no alert
+
+    prepare_jobs.tick(t + timedelta(minutes=5))  # before next_try: nothing
+    assert prepare_jobs.load_state()["jobs"]["smn_wrf|2026-12-05T12"]["attempts"] == 1
+    prepare_jobs.tick(t + timedelta(minutes=10))
+    smn = prepare_jobs.load_state()["jobs"]["smn_wrf|2026-12-05T12"]
+    assert smn["attempts"] == 2 and smn["next_try"] == "2026-12-05T18:00:00+00:00"  # 20 min
+    assert ("GET", "https://hc.example/prepare") in [(m, u) for m, u, _ in pings]  # CAMS succeeded
+
+    pings.clear()
+    prepare_jobs.tick(utc("2026-12-06 03:01"))  # past the SMN deadline (12z + 5 h + 10 h)
+    assert prepare_jobs.load_state()["jobs"]["smn_wrf|2026-12-05T12"]["status"] == "failed"
+    fails = [c for c in pings if c[1] == "https://hc.example/prepare/fail"]
+    assert len(fails) == 1 and b"smn_wrf|2026-12-05T12 not prepared by" in fails[0][2]
+    prepare_jobs.tick(utc("2026-12-06 03:05"))
+    assert len([c for c in pings if c[1].endswith("/fail")]) == 1  # reported once
+
+
+def test_running_job_left_by_a_restart_is_tried_again(fake_steps):
+    done, _, _ = fake_steps
+    key = "cams_global|2026-12-05T00"
+    prepare_jobs.save_state({"jobs": {key: {"status": "running", "attempts": 1, "started": "x"}}})
+    prepare_jobs.tick(utc("2026-12-05 13:00"))
+    entry = prepare_jobs.load_state()["jobs"][key]
+    assert entry["status"] == "succeeded" and entry["attempts"] == 2 and (key, "prepare") in done
+
+
+def test_climate_on_start_and_weekly(fake_steps):
+    done, _, _ = fake_steps
+    started = utc("2026-12-08 10:00")
+    prepare_jobs.tick(started, started)
+    keys = [k for k, _ in done if k.startswith("climate")]
+    assert keys == ["climate|week-2026-W50", "climate|start-2026-12-08T10:00"]
+    prepare_jobs.tick(started + timedelta(hours=1), started)
+    assert len([k for k, _ in done if k.startswith("climate")]) == 2  # both succeeded: not again
+    prepare_jobs.tick(utc("2026-12-14 04:00"), started)
+    assert done[-1] == ("climate|week-2026-W51", "prepare")
+
+
+def test_a_run_already_in_the_store_needs_no_steps(fake_steps):
+    from tests.api_support import synthetic_cams_store
+
+    done, _, _ = fake_steps
+    synthetic_cams_store(pd.Timestamp("2026-12-05T00:00", tz="UTC"))
+    prepare_jobs.tick(utc("2026-12-05 13:00"))
+    entry = prepare_jobs.load_state()["jobs"]["cams_global|2026-12-05T00"]
+    assert entry["status"] == "succeeded" and entry["note"] == "run already in the store"
+    assert not [d for d in done if d[0].startswith("cams_global")]
+
+
+def test_monitor_in_conditions_mode_probes_conditions(tmp_path, monkeypatch, pings):
+    from dataclasses import replace
+
+    from tests.e2e.make_snapshot import NOW, OUT
+
+    monkeypatch.setenv("GOTIME_STORAGE_ROOT", str(OUT))
+    monkeypatch.setenv("GOTIME_API_KEYS_FILE", str(tmp_path / "k.json"))
+    monkeypatch.setenv("GOTIME_SERVING_MODE", "conditions")
+    monkeypatch.setenv(heartbeat.MONITOR, "https://hc.example/monitor")
+    settings = load_settings()
+    _, key = create_key(settings.keys_file, "monitor", "sandbox")
+    clock = {"now": NOW}
+    api = create_app(replace(settings), clock=lambda: clock["now"], reload_in_background=False)
+    seen = []
+
+    def client(**kw):
+        if "base_url" not in kw:
+            return FakeHttp()
+        c = TestClient(api)
+        real = c.get
+        c.get = lambda url, **k: seen.append(url) or real(url, **k)
+        return c
+
+    monkeypatch.setattr(monitor.httpx, "Client", client)
+    monkeypatch.setenv("GOTIME_MONITOR_KEY", key)
+    assert monitor.run("http://api") == 0
+    assert seen == ["/v1/ready", "/v1/conditions"] and pings[-1][:2] == ("GET", "https://hc.example/monitor")
+    clock["now"] = NOW + timedelta(hours=10)  # SMN 20 h old: degraded, still ready
+    assert monitor.run("http://api") == 1
+    assert pings[-1][1].endswith("/fail") and b"smn_wrf degraded" in pings[-1][2]
+
+
+def test_no_prepare_jobs_in_guidance_mode(fake_steps, monkeypatch):
+    done, _, _ = fake_steps
+    monkeypatch.setenv("GOTIME_SERVING_MODE", "guidance")
+    prepare_jobs.tick(utc("2026-12-05 17:30"), utc("2026-12-05 17:30"))
+    assert done == [] and prepare_jobs.load_state() == {"jobs": {}}

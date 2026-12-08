@@ -6,7 +6,8 @@ Exceptions, kept under the storage root so a lookup takes about a second:
   SMN WRF and CAMS global are read from stores prepared once per run (`gotime-data prepare smn_wrf`,
   `gotime-data prepare cams_global`). Not prepared, stale or outside the area -> SMN: ECMWF takes over;
   CAMS: a live request for the point (slow, minutes in the ADS queue).
-  ERA5 percentiles are cached per 0.25 deg cell after the first request (climate.py).
+  ERA5 percentiles are cached per 0.25 deg cell after the first request (climate.py); the API's
+  lookup_prepared only reads that cache.
 
 Sources for Argentina (docs/data-sources.md section 11):
   weather        SMN WRF, 4 km, hourly, 0-72 h (T and wind debiased by SMN)   fallback: ECMWF IFS 0.1 deg
@@ -59,6 +60,7 @@ class PointResult:
     sites: pd.DataFrame
     sources: dict[str, str]
     observed: pd.DataFrame = field(default_factory=empty_hourly)
+    quality: dict[str, dict] = field(default_factory=dict)  # per prepared source: prepared.quality_report
 
     def table(self) -> pd.DataFrame:
         """One row per local hour, one column per variable; weather from SMN WRF where it has a value."""
@@ -201,15 +203,13 @@ def in_argentina(lat: float, lon: float) -> bool:
     return lat_min <= lat <= lat_max and lon_min <= lon <= lon_max
 
 
-def lookup_prepared(
-    lat: float, lon: float, hours: int = 72, now=None, workdir: Path | None = None
-) -> PointResult:
+def lookup_prepared(lat: float, lon: float, hours: int = 72, now=None) -> PointResult:
     """The point lookup for the API: prepared stores and the climate cache only, never a live forecast fetch.
 
     SMN WRF and CAMS global come only from their prepared stores; when a store is missing, stale or does
     not cover the point, that source is reported (status text) and its values stay missing. There is no
-    ECMWF fallback and no OpenAQ. The ERA5 percentiles come from the cache; a cell not cached yet is
-    fetched once (about 30-40 s) and then cached.
+    ECMWF fallback and no OpenAQ. The ERA5 percentiles come from the cache only (`gotime-data prepare
+    climate`); a cell that is not cached is reported as not prepared, without a request.
     """
     from .sources import cams_global, smn_wrf
 
@@ -233,10 +233,17 @@ def lookup_prepared(
         status[name] = "ok"
         frames.append(batch.hourly)
         site_frames.append(batch.sites)
+    quality = {}
+    for name in ("smn_wrf", "cams_global"):
+        try:
+            quality[name] = prepared.quality_report(name)
+        except Exception as exc:  # a broken status file must not stop the lookup
+            log.warning("prepared lookup: %s quality unreadable: %s", name, type(exc).__name__)
     try:
-        with tempfile.TemporaryDirectory(prefix="gotime-climate-") as tmp:
-            clim = climate.lookup(lat, lon, tz, Path(tmp), now, cache=climate.cache_dir())
+        clim = climate.read_cached(lat, lon, tz)  # cache only: cells are filled by `prepare climate`
         status["era5"] = "ok"
+    except prepared.NotPrepared as exc:
+        status["era5"] = str(exc)
     except Exception as exc:
         log.warning("prepared lookup: ERA5 climate failed: %s", type(exc).__name__)
         status["era5"] = f"failed: {type(exc).__name__}"
@@ -249,7 +256,15 @@ def lookup_prepared(
     sites = pd.concat(site_frames, ignore_index=True) if site_frames else pd.DataFrame(columns=SITE_COLUMNS)
     sites = sites[~sites["site_id"].str.endswith(ALTERNATIVE_SITE_SUFFIX)]
     return PointResult(
-        lat, lon, tz, hourly.reset_index(drop=True), daily, clim, sites.reset_index(drop=True), status
+        lat,
+        lon,
+        tz,
+        hourly.reset_index(drop=True),
+        daily,
+        clim,
+        sites.reset_index(drop=True),
+        status,
+        quality=quality,
     )
 
 

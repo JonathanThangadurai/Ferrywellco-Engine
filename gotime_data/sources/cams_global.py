@@ -14,6 +14,7 @@ read_point() takes the nearest land cell (CAMS lsm >= 0.5) from it. Not prepared
 outside the box raises, and the point lookup falls back to a live request (fetch for the point).
 """
 
+import json
 import logging
 import os
 import shutil
@@ -229,8 +230,10 @@ def fetch_lsm(run: pd.Timestamp) -> Path:
 def prepare(run: pd.Timestamp | None = None, now=None) -> Path:
     """Fetch one run for the Argentina box (surface + level 137) into the store. Returns its folder.
 
-    Written to <run>.partial first and renamed when both files are there, so a half-done run is never
-    read. Keeps the newest run plus one spare.
+    Written to <run>.partial first and renamed only when both files pass the quality gate (check_run:
+    all MAX_LEAD + 1 hours, every required variable with values in every hour), so a half-done or
+    incomplete run is never read. A rejected run is deleted and recorded (prepared.QualityFailed);
+    the previous run stays in use. Keeps the newest run plus one spare.
     """
     run = utc(run) if run is not None else latest_run(now)
     fetch_lsm(run)
@@ -253,6 +256,11 @@ def prepare(run: pd.Timestamp | None = None, now=None) -> Path:
         target = partial / f"{part}.nc"
         if not target.exists():
             ads_retrieve("ADS_URL", DATASET, base | extra, target)
+    problems = check_run(partial)
+    if problems:
+        shutil.rmtree(partial)  # the next try downloads the run again
+    prepared.gate(NAME, run, problems)
+    (partial / "quality.json").write_text(json.dumps(prepared.passed(MAX_LEAD + 1, STORE_VARS)))
     if folder.exists():
         shutil.rmtree(folder)
     os.replace(partial, folder)
@@ -260,6 +268,33 @@ def prepare(run: pd.Timestamp | None = None, now=None) -> Path:
     log.info("CAMS global %s prepared for Argentina: %.1f MB", run, size)
     prepared.remove_old(NAME)
     return folder
+
+
+# Variable names in the ADS NetCDF files (requested as SURFACE_VARS and LEVEL_VARS).
+STORE_VARS = ["pm2p5", "pm10", "sp", "t2m", "no2", "go3"]
+
+
+def check_run(folder: Path) -> list[str]:
+    """Quality gate for a downloaded run: all hours, required variables, values in every hour."""
+    problems = []
+    for part, names in (("surface", STORE_VARS[:4]), ("level137", STORE_VARS[4:])):
+        try:
+            with xr.open_dataset(folder / f"{part}.nc") as ds:
+                hours = pd.to_datetime(np.asarray(ds["valid_time"].values).ravel()).unique()
+                if len(hours) != MAX_LEAD + 1:
+                    problems.append(f"{part}: {len(hours)} of {MAX_LEAD + 1} hours")
+                for name in names:
+                    if name not in ds:
+                        problems.append(f"{part}: {name} missing")
+                        continue
+                    values = np.asarray(ds[name].values, dtype="float64")
+                    per_hour = values.reshape(values.shape[0], -1) if values.ndim > 1 else values[:, None]
+                    empty = int((~np.isfinite(per_hour).any(axis=1)).sum())
+                    if empty:
+                        problems.append(f"{part}: {name} has no values in {empty} hour(s)")
+        except (OSError, ValueError, KeyError) as exc:
+            problems.append(f"{part}: unreadable ({type(exc).__name__})")
+    return problems
 
 
 def _near(ds, loc: dict):

@@ -1,9 +1,10 @@
 """GET /v1/conditions: hourly weather and air quality, daily air means and local climate for one point.
 
-Argentina only (V1 test endpoint). It reads ONLY the prepared stores (SMN WRF, CAMS global; made by
-`gotime-data prepare ...`) and the ERA5 climate cache, through gotime_data.point.lookup_prepared. It never
-starts a forecast download; the one exception is a climate cell that is not cached yet, which is fetched
-once (about 30-40 s) and then cached. OpenAQ is never used here (internal only).
+Argentina only (V1 test endpoint, not production). It reads ONLY the prepared stores (SMN WRF, CAMS
+global) and the ERA5 climate cache, all written by `gotime-data prepare ...` (run by the scheduler), through
+gotime_data.point.lookup_prepared. It never starts a download: a climate cell that is not cached is
+reported as unavailable (not_prepared). OpenAQ is never used here (internal only). No ETag: the answer
+depends on the clock and the stores, not on a snapshot.
 
 Coordinates are rounded to 2 decimals on arrival (as for /v1/guidance) and never logged.
 """
@@ -13,8 +14,9 @@ from datetime import datetime
 
 import pandas as pd
 
-from gotime_data import grid
+from gotime_data import grid, prepared
 from gotime_data.point import AIR, WEATHER, in_argentina, lookup_prepared
+from gotime_data.sources import cams_global, smn_wrf
 
 from .problems import Problem
 from .settings import Settings
@@ -64,13 +66,31 @@ def _reason(text: str) -> str:
     return next((code for start, code in REASONS.items() if text.startswith(start)), "error")
 
 
+def _quality(report: dict) -> dict:
+    """run_quality of the served run, and rejected_run when a newer run failed the quality gate."""
+    out = {}
+    if "rejected_run" in report:
+        rejected = report["rejected_run"]
+        out["rejected_run"] = {
+            "issue_time": rejected["issue_time"].isoformat().replace("+00:00", "Z"),
+            "problems": list(rejected["problems"])[:5],
+        }
+    return out
+
+
 def source_status(result, settings: Settings, now: datetime) -> list[dict]:
-    """ok / degraded (by data age, serving.yaml freshness_h) / unavailable with a reason code."""
+    """ok / degraded (by data age, serving.yaml freshness_h) / unavailable with a reason code.
+
+    Forecast sources also say whether the served run passed the quality gate (run_quality) and list a
+    newer run that was rejected (rejected_run), so a tester can see why the data is older than expected.
+    """
     out = []
     for source in FORECAST_SOURCES:
         state = result.sources.get(source, "failed")
+        report = result.quality.get(source, {})
         if state != "ok":
-            out.append({"source": source, "status": "unavailable", "reason": _reason(state)})
+            entry = {"source": source, "status": "unavailable", "reason": _reason(state)}
+            out.append(entry | _quality(report))
             continue
         issue = result.hourly.loc[result.hourly["source"] == source, "issue_time_utc"].max()
         age_h = max((pd.Timestamp(now) - issue).total_seconds() / 3600, 0)
@@ -81,13 +101,15 @@ def source_status(result, settings: Settings, now: datetime) -> list[dict]:
                 "status": status,
                 "issue_time": issue.isoformat().replace("+00:00", "Z"),
                 "forecast_age_h": round(age_h, 1),
+                "run_quality": report.get("run_quality", "not_checked"),
             }
+            | _quality(report)
         )
     era5 = result.sources.get("era5", "failed")
     out.append(
         {"source": "era5", "status": "ok"}
         if era5 == "ok"
-        else {"source": "era5", "status": "unavailable", "reason": "error"}
+        else {"source": "era5", "status": "unavailable", "reason": _reason(era5)}
     )
     return out
 
@@ -148,9 +170,9 @@ def build(lat: float, lon: float, hours: int, settings: Settings, now: datetime,
 
 
 def local_climate(clim: dict, state: str | None) -> dict:
-    """Warm-season percentiles of the daily mean temperature at the ERA5 cell, or status unavailable."""
+    """Warm-season percentiles of the daily mean temperature at the ERA5 cell, or unavailable + reason."""
     if state != "ok" or not clim:
-        return {"status": "unavailable"}
+        return {"status": "unavailable", "reason": _reason(state or "failed")}
     return {
         "status": "ok",
         "season": clim["season"],
@@ -162,3 +184,22 @@ def local_climate(clim: dict, state: str | None) -> dict:
         "t2m_c_daily_mean_p99": clim["p99_c"],
         "era5_cell": {"lat": clim.get("era5_cell_lat"), "lon": clim.get("era5_cell_lon")},
     }
+
+
+def prepared_ready(now: datetime) -> dict:
+    """/v1/ready in conditions mode: every forecast store has a run within its maximum age, else 503."""
+    out = {}
+    for source, max_age in (("smn_wrf", smn_wrf.MAX_AGE), ("cams_global", cams_global.MAX_AGE)):
+        try:
+            _, run = prepared.newest(source, max_age, now)
+        except (prepared.NotPrepared, prepared.Stale) as exc:
+            reason = _reason(str(exc)).replace("_", " ")
+            raise Problem(
+                503,
+                "data-unavailable",
+                detail=f"Prepared store {source}: {reason}.",
+                headers={"Retry-After": "300"},
+            ) from None
+        age = (pd.Timestamp(now) - run).total_seconds()
+        out[source] = {"issue_time": run.isoformat().replace("+00:00", "Z"), "age_s": int(max(age, 0))}
+    return out

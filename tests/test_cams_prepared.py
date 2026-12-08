@@ -71,7 +71,8 @@ def ads(monkeypatch):
 def test_prepare_writes_the_run_and_fetches_the_mask_once(storage, ads):
     folder = cams_global.prepare(RUN)
     assert folder == prepared.store_dir("cams_global") / "2026120500"
-    assert {p.name for p in folder.iterdir()} == {"surface.nc", "level137.nc"}
+    assert {p.name for p in folder.iterdir()} == {"surface.nc", "level137.nc", "quality.json"}
+    assert prepared.run_quality(folder)["status"] == "passed"
     assert cams_global.static_lsm_file().exists()
     cams_global.prepare(RUN + pd.Timedelta(hours=12))
     assert sum(v == ["land_sea_mask"] for v in ads) == 1  # static: fetched once
@@ -120,3 +121,39 @@ def test_live_path_lines_up_model_level_longitudes(storage, ads, monkeypatch):
     no2 = batch.hourly.query("variable == 'no2_ugm3' and site_id == 'grid:cams_global:point'")["value"]
     expected = convert.mmr_to_ugm3(pd.Series([2e-8 * 3]), pd.Series([101325.0]), pd.Series([298.15]))[0]
     assert len(no2) == cams_global.MAX_LEAD + 1 and no2.to_numpy() == pytest.approx(expected, rel=1e-5)
+
+
+@pytest.mark.parametrize(
+    "damage, problem",
+    [
+        (lambda ds: ds.isel(forecast_period=slice(0, 100)), "surface: 100 of 121 hours"),
+        (lambda ds: ds.drop_vars("pm10"), "surface: pm10 missing"),
+        (
+            lambda ds: ds.assign(t2m=ds["t2m"].where(ds["forecast_period"] != ds["forecast_period"][5])),
+            "surface: t2m has no values in 1 hour(s)",
+        ),
+    ],
+)
+def test_quality_gate_keeps_the_previous_run(storage, ads, monkeypatch, damage, problem):
+    """An incomplete ADS run is not published; the previous run stays and the rejection is recorded."""
+    cams_global.prepare(RUN)
+    newer = RUN + pd.Timedelta(hours=12)
+    good = cams_global.ads_retrieve
+
+    def incomplete(url_name, dataset, request, target):
+        good(url_name, dataset, request, target)
+        if "model_level" not in request and request["variable"] != ["land_sea_mask"]:
+            with xr.open_dataset(target) as ds:
+                broken = damage(ds.load())
+            broken.to_netcdf(target)
+
+    monkeypatch.setattr(cams_global, "ads_retrieve", incomplete)
+    with pytest.raises(prepared.QualityFailed, match="not published"):
+        cams_global.prepare(newer)
+    assert [p.name for p in prepared.runs("cams_global")] == ["2026120500"]
+    assert not list(prepared.store_dir("cams_global").glob("*.partial"))
+    report = prepared.quality_report("cams_global")
+    assert report["rejected_run"]["problems"] == [problem]
+    monkeypatch.setattr(cams_global, "ads_retrieve", good)
+    cams_global.prepare(newer)  # the next try downloads the run again and passes
+    assert prepared.quality_report("cams_global") == {"run_quality": "passed"}

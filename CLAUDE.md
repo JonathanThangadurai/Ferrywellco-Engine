@@ -84,10 +84,17 @@ Target server: Hetzner VPS, 4 GB RAM, 40 GB disk.
 - [x] Stage D3: Docker/compose/Caddy, `gotime_ops/` (scheduler, heartbeats, quality, monitor, backup, source
   checks), CI + nightly/weekly source checks, golden/property/e2e tests, docs. Merged (PR #1).
 - GitHub Actions secrets: KNMI_API_KEY, KNMI_EDR_API_KEY, COPERNICUS_KEY, OPENAQ_API_KEY; variables: ADS_URL, CDS_URL.
-  Heartbeats: HC_PING_INGEST/PRECOMPUTE/MONITOR (env; never log or commit).
+  Heartbeats: HC_PING_INGEST/PRECOMPUTE/MONITOR/PREPARE (env; never log or commit).
 - [x] Argentina point lookup: SMN prepared store, CAMS global, OpenAQ, ERA5; verified live 5 Dec 2026. Merged (PR #13).
 - [x] Argentina fast lookup: CAMS global prepared store with CAMS lsm, ERA5 climate cache, CAMS longitude fix.
-  Merged (PR #14). Scheduler jobs for `prepare smn_wrf|cams_global` come when there is a server.
-- [ ] API 0.2.0 `GET /v1/conditions` (Argentina test endpoint; prepared stores + climate cache only, no OpenAQ,
-  no snapshot needed): branch `api-conditions-endpoint`, PR open. Public test via Cloudflare quick tunnel
-  (docs/operations.md). CI Newman runs it on synthetic stores in tests/fixtures/e2e (make_snapshot conditions).
+  Merged (PR #14).
+- [x] API 0.2.0 `GET /v1/conditions` (Argentina test endpoint; prepared stores + climate cache only, no OpenAQ,
+  no snapshot needed). Merged (PR #15). Public test via Cloudflare quick tunnel (docs/operations.md).
+- [ ] API 0.3.0, conditions operations (branch `conditions-ops`, PR open): `/v1/conditions` is a tester endpoint,
+  not production. API read-only for the climate cache (`gotime-data prepare climate`, cities in
+  `config/climate_cities.yaml`; uncached cell -> `not_prepared`). Scheduler prepare jobs (`gotime_ops/prepare_jobs.py`,
+  own state file, pending/running/succeeded/failed, backoff, HC_PING_PREPARE). Quality gate on prepared runs
+  (`run_quality`, `rejected_run`). Serving mode guidance|conditions|both (`GOTIME_SERVING_MODE`) for routes,
+  `/v1/ready` and the monitor. One API worker. Tests never read keys.env (conftest guard).
+- Later, separate branches: latest_complete_cycles fallback bug with the EEA fix; snapshot IDs and ETags on the
+  guidance path; scheduler state model for the existing cycle jobs; off-server backups and release workflow.

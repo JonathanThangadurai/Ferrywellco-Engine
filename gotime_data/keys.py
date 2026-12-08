@@ -24,12 +24,12 @@ def parse_env_file(path: Path) -> dict[str, str]:
     return values
 
 
-def load_keys(path: Path = KEYS_FILE) -> None:
-    """Put keys from the file into os.environ, but only where the variable is not already set.
+def load_keys(path: Path | None = None) -> None:
+    """Put keys from the file (default KEYS_FILE) into os.environ, only where the variable is not set.
 
     The environment wins so a server can inject keys without the file.
     """
-    for name, value in parse_env_file(path).items():
+    for name, value in parse_env_file(path or KEYS_FILE).items():
         os.environ.setdefault(name, value)
 
 

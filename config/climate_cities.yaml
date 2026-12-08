@@ -1,0 +1,16 @@
+# Cities whose ERA5 climate cell is prepared by `gotime-data prepare climate` (default: all of them).
+# lat/lon: city centre. The API serves the local climate only for cells prepared here; any other point
+# gets local_climate status "unavailable", reason "not_prepared".
+
+cities:
+  buenos_aires: {name: Buenos Aires, lat: -34.6037, lon: -58.3816}
+  cordoba: {name: Cordoba, lat: -31.4201, lon: -64.1888}
+  rosario: {name: Rosario, lat: -32.9442, lon: -60.6505}
+  mendoza: {name: Mendoza, lat: -32.8895, lon: -68.8458}
+  la_plata: {name: La Plata, lat: -34.9214, lon: -57.9545}
+  mar_del_plata: {name: Mar del Plata, lat: -38.0055, lon: -57.5426}
+  san_miguel_de_tucuman: {name: San Miguel de Tucuman, lat: -26.8083, lon: -65.2176}
+  salta: {name: Salta, lat: -24.7821, lon: -65.4232}
+  neuquen: {name: Neuquen, lat: -38.9516, lon: -68.0591}
+  bariloche: {name: Bariloche, lat: -41.1335, lon: -71.3103}
+  ushuaia: {name: Ushuaia, lat: -54.8019, lon: -68.3030}

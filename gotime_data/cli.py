@@ -7,6 +7,8 @@ clean            retention: raw > 2 days deleted, live > 10 days moved to the ar
 read             print hourly rows for a location (for a quick look)
 prepare smn_wrf  download the newest 00z/12z SMN WRF run once and write the tiled Argentina store
 prepare cams_global  the newest CAMS global run for the Argentina box (+ CAMS land-sea mask, once)
+prepare climate  ERA5 climate cache for cities (--cities "Buenos Aires,Cordoba"; default: all in
+                 config/climate_cities.yaml); only cells not cached or not up to date are fetched
 point LAT LON    weather, air quality and local climate for one GPS position now (SMN: prepared store)
 """
 
@@ -53,8 +55,10 @@ def main(argv: list[str] | None = None) -> int:
     rd.add_argument("--variables", nargs="*")
     rd.add_argument("--kind", default="forecast")
     pr = sub.add_parser("prepare")
-    pr.add_argument("source", choices=["smn_wrf", "cams_global"])
+    pr.add_argument("source", choices=["smn_wrf", "cams_global", "climate"])
     pr.add_argument("--run", help="run time YYYYMMDDHH (00 or 12 UTC; default: newest complete run)")
+    pr.add_argument("--cities", help="climate: comma-separated city names (default: all configured)")
+    pr.add_argument("--ring", type=int, default=0, help="climate: also N rings of cells around each city")
     pt = sub.add_parser("point")
     pt.add_argument("lat", type=float)
     pt.add_argument("lon", type=float)
@@ -85,6 +89,12 @@ def main(argv: list[str] | None = None) -> int:
         df = get_hourly(args.location, start, start + timedelta(hours=args.hours), args.variables, args.kind)
         with pd.option_context("display.max_rows", 200, "display.width", 200):
             print(df)
+    elif args.command == "prepare" and args.source == "climate":
+        from . import climate
+
+        names = [n for n in (args.cities or "").split(",") if n.strip()]
+        done = climate.prepare(names or None, ring=args.ring)
+        print(f"climate: {len(done['stored'])} cell(s) stored, {len(done['cached'])} already cached")
     elif args.command == "prepare":
         from .sources import cams_global, smn_wrf
 

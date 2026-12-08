@@ -1,5 +1,7 @@
 """Local climate percentiles on SYNTHETIC hourly temperatures (no network)."""
 
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -57,3 +59,58 @@ def test_percentiles_are_cached_per_era5_cell(tmp_path, monkeypatch):
     assert len(calls) == 1
     climate.lookup(-34.6037, -58.3816, "UTC", tmp_path, cache=cache)  # other time zone: computed again
     assert len(calls) == 2
+
+
+def test_read_cached_never_requests(tmp_path, monkeypatch):
+    monkeypatch.setattr(climate, "fetch", lambda *a, **k: pytest.fail("the API path must not request ERA5"))
+    with pytest.raises(climate.NotPrepared, match="not prepared"):
+        climate.read_cached(-34.6037, -58.3816, "America/Argentina/Buenos_Aires", cache=tmp_path)
+
+
+def test_default_cities_and_names():
+    ids = climate.city_ids(None)
+    assert len(ids) == 11 and ids[0] == "buenos_aires" and "ushuaia" in ids
+    assert climate.city_ids(["Buenos Aires", "mar_del_plata", " San Miguel de Tucuman"]) == [
+        "buenos_aires",
+        "mar_del_plata",
+        "san_miguel_de_tucuman",
+    ]
+    with pytest.raises(ValueError, match="unknown cities: Atlantis"):
+        climate.city_ids(["Atlantis"])
+
+
+def test_cells_for_a_city_and_a_ring():
+    assert climate.cells_for(-34.6037, -58.3816) == [(-34.5, -58.5)]  # the cell the API looks up
+    ring = climate.cells_for(-34.6037, -58.3816, ring=1)
+    assert len(ring) == 9 and (-34.75, -58.25) in ring
+
+
+def test_prepare_fetches_missing_cells_only_and_reports_failures(storage, monkeypatch):
+    """First run stores the cells; the second finds them cached; a failing cell does not stop the others."""
+    calls, failing = [], {(-31.5, -64.25)}  # Cordoba's cell fails on the first run
+
+    def fake_fetch_and_store(lat, lon, tz, workdir, now, cache):
+        calls.append((lat, lon))
+        if (lat, lon) in failing:
+            raise RuntimeError("cds busy")
+        entry = {"tz": tz, "last_year": climate.years(now)[1], "era5_cell_lat": lat, "era5_cell_lon": lon}
+        cache.mkdir(parents=True, exist_ok=True)
+        climate.cache_file(cache, lat, lon).write_text(json.dumps(entry))
+
+    monkeypatch.setattr(climate, "_fetch_and_store", fake_fetch_and_store)
+    now = pd.Timestamp("2026-12-08")
+    with pytest.raises(RuntimeError, match="cordoba -31.50_-64.25"):
+        climate.prepare(["Buenos Aires", "Cordoba", "Mendoza"], now=now)
+    assert len(calls) == 3
+    failing.clear()
+    done = climate.prepare(["Buenos Aires", "Cordoba", "Mendoza"], now=now)
+    assert done == {
+        "stored": ["cordoba -31.50_-64.25"],
+        "cached": ["buenos_aires -34.50_-58.50", "mendoza -33.00_-68.75"],
+    }
+    found = climate.read_cached(-34.6037, -58.3816, "America/Argentina/Buenos_Aires")
+    assert found["cache"] == "hit"
+    # A new year has completed: the cells are fetched again (the cache is never older than one year).
+    assert not climate.is_current(
+        climate.cache_dir(), -34.5, -58.5, "America/Argentina/Buenos_Aires", pd.Timestamp("2027-01-02")
+    )

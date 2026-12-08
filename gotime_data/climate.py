@@ -8,24 +8,29 @@ season and report its 75th, 90th and 99th percentiles.
 
 Warm season follows the hemisphere: May-September in the north, November-March in the south.
 
-Cache: the percentiles of each ERA5 0.25 deg cell are kept permanently in
-<root>/static/era5_climate/<lat>_<lon>.json (keyed by the cell the ERA5 file reports, with the years and
-time zone used), so later lookups in the same cell need no CDS request. The cell of a point is predicted
-by rounding to 0.25 deg; a point exactly halfway between two cells may miss the cache (it is then
-fetched again, which is only slower).
+Cache: the percentiles of each ERA5 0.25 deg cell are kept in <root>/static/era5_climate/<lat>_<lon>.json
+(keyed by the cell the ERA5 file reports, with the years and time zone used). The cell of a point is
+predicted by rounding to 0.25 deg.
+
+Who writes the cache: `gotime-data prepare climate` (prepare(): the cities in config/climate_cities.yaml,
+run by the scheduler on start and weekly; a cell is fetched again only when a new year has completed) and
+the command line point lookup (lookup()). The API only reads it (read_cached()): an uncached cell is
+"not prepared", never a CDS request inside a request.
 """
 
 import json
 import logging
-import threading
+import tempfile
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import xarray as xr
+import yaml
 
-from .config import raw_dir
+from .config import REPO_ROOT, raw_dir
 from .convert import kelvin_to_celsius
+from .prepared import NotPrepared
 from .sources._common import ads_retrieve, now_utc
 from .sources.era5 import open_download
 
@@ -34,7 +39,7 @@ log = logging.getLogger(__name__)
 DATASET = "reanalysis-era5-single-levels-timeseries"
 YEARS = 20
 PERCENTILES = (75, 90, 99)
-_FETCH_LOCK = threading.Lock()  # one CDS request at a time per process (CDS queue rule)
+CITIES_FILE = REPO_ROOT / "config" / "climate_cities.yaml"
 ATTRIBUTION = "Copernicus Climate Change Service (C3S), ERA5 hourly time series, CC BY 4.0"
 
 
@@ -109,20 +114,21 @@ def cache_file(cache: Path, cell_lat: float, cell_lon: float) -> Path:
 
 
 def lookup(lat: float, lon: float, tz: str, workdir: Path, now=None, cache: Path | None = None) -> dict:
-    """Warm-season percentiles for the point, plus the ERA5 cell they come from.
+    """Warm-season percentiles for the point, plus the ERA5 cell they come from (command line point lookup).
 
     With `cache`, a stored result for the point's cell (same time zone) is returned without a request,
-    and a new result is stored. `cache` in the result says "hit" or "stored".
+    and a new result is stored. `cache` in the result says "hit" or "stored". The API never calls this:
+    it reads the cache only (read_cached) and cells are filled by prepare().
     """
-    cached = read_cache(cache, lat, lon, tz)
-    if cached:
-        return cached
-    with _FETCH_LOCK:  # two requests for the same new cell: the second one finds the first one's result
-        return (
-            cached
-            if (cached := read_cache(cache, lat, lon, tz))
-            else _fetch_and_store(lat, lon, tz, workdir, now, cache)
-        )
+    return read_cache(cache, lat, lon, tz) or _fetch_and_store(lat, lon, tz, workdir, now, cache)
+
+
+def read_cached(lat: float, lon: float, tz: str, cache: Path | None = None) -> dict:
+    """The cached percentiles for the point's cell, or NotPrepared; never a request (API)."""
+    found = read_cache(cache or cache_dir(), lat, lon, tz)
+    if found is None:
+        raise NotPrepared("not prepared: climate cell not cached (`gotime-data prepare climate`)")
+    return found
 
 
 def read_cache(cache: Path | None, lat: float, lon: float, tz: str) -> dict | None:
@@ -146,6 +152,81 @@ def _fetch_and_store(lat: float, lon: float, tz: str, workdir: Path, now, cache:
     if cache is not None and "era5_cell_lat" in out:
         path = cache_file(cache, out["era5_cell_lat"], out["era5_cell_lon"])
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(out, indent=1))
+        partial = path.with_suffix(".partial")
+        partial.write_text(json.dumps(out, indent=1))
+        partial.replace(path)  # a reader never sees half a file
         out = out | {"cache": "stored"}
     return out
+
+
+# ---- prepare: fill the cache for a list of cities (`gotime-data prepare climate`, scheduler weekly) ----
+
+
+def cities() -> dict[str, dict]:
+    """The cities in config/climate_cities.yaml: id -> {name, lat, lon}."""
+    return yaml.safe_load(CITIES_FILE.read_text())["cities"]
+
+
+def city_ids(names: list[str] | None) -> list[str]:
+    """City ids for names such as "Buenos Aires", "buenos_aires" or "Mar del Plata" (default: all cities)."""
+    known = cities()
+    if not names:
+        return list(known)
+    by_name = {_key(c["name"]): cid for cid, c in known.items()} | {_key(cid): cid for cid in known}
+    unknown = [n for n in names if _key(n) not in by_name]
+    if unknown:
+        raise ValueError(f"unknown cities: {', '.join(unknown)} (see {CITIES_FILE.name})")
+    return [by_name[_key(n)] for n in names]
+
+
+def _key(name: str) -> str:
+    return name.strip().lower().replace("-", " ").replace("_", " ")
+
+
+def cells_for(lat: float, lon: float, ring: int = 0) -> list[tuple[float, float]]:
+    """The ERA5 cell of the point (rounded to 2 decimals, as the API does) and `ring` cells around it."""
+    clat, clon = cell_of(round(lat, 2), round(lon, 2))
+    steps = range(-ring, ring + 1)
+    return [(clat + 0.25 * i, clon + 0.25 * j) for i in steps for j in steps]
+
+
+def is_current(cache: Path, cell_lat: float, cell_lon: float, tz: str, now=None) -> bool:
+    """The cell is cached for this time zone and covers the newest complete year."""
+    path = cache_file(cache, cell_lat, cell_lon)
+    if not path.exists():
+        return False
+    entry = json.loads(path.read_text())
+    return entry.get("tz") == tz and entry.get("last_year") == years(now)[1]
+
+
+def prepare(names: list[str] | None = None, ring: int = 0, now=None) -> dict[str, list[str]]:
+    """Fetch every listed city's cell that is not cached (or not up to date) into the cache.
+
+    One CDS request per cell, one at a time (about 1 min each). A cell that fails does not stop the
+    others; RuntimeError afterwards lists the failures, so a scheduled job retries only those.
+    Returns {"stored": [...], "cached": [...]} as "city lat_lon".
+    """
+    from .point import default_tz
+
+    cache = cache_dir()
+    done: dict[str, list[str]] = {"stored": [], "cached": [], "failed": []}
+    known = cities()
+    for cid in city_ids(names):
+        city = known[cid]
+        tz = default_tz(city["lat"], city["lon"])
+        for cell_lat, cell_lon in cells_for(city["lat"], city["lon"], ring):
+            label = f"{cid} {cell_lat:.2f}_{cell_lon:.2f}"
+            if is_current(cache, cell_lat, cell_lon, tz, now):
+                done["cached"].append(label)
+                continue
+            try:
+                with tempfile.TemporaryDirectory(prefix="gotime-climate-") as tmp:
+                    _fetch_and_store(cell_lat, cell_lon, tz, Path(tmp), now, cache)
+                done["stored"].append(label)
+                log.info("climate: %s stored", label)
+            except Exception as exc:
+                log.error("climate: %s failed: %s", label, type(exc).__name__)
+                done["failed"].append(f"{label}: {type(exc).__name__}")
+    if done["failed"]:
+        raise RuntimeError("climate cells failed: " + "; ".join(done["failed"]))
+    return {"stored": done["stored"], "cached": done["cached"]}

@@ -32,6 +32,7 @@ uv run gotime-data read amsterdam --hours 48 --variables t2m_c pm25_ugm3
 uv run gotime-data clean
 uv run gotime-data prepare smn_wrf         # newest 00z/12z SMN WRF run once -> tiled Argentina store (~4 min)
 uv run gotime-data prepare cams_global     # newest CAMS global run for the Argentina box (~2.5 min, ADS queue)
+uv run gotime-data prepare climate --cities "Buenos Aires,Cordoba"  # ERA5 climate cache (default: 11 cities)
 uv run gotime-data point -34.6037 -58.3816  # one GPS position (Argentina): ~4 s with prepared stores
 uv run pytest                             # no network; small saved fixtures in tests/fixtures/
 uv run ruff check .
@@ -43,7 +44,7 @@ uv run ruff check .
 uv run gotime-api precompute              # after ingest: new serving snapshot if the forecast cycles changed
 uv run gotime-api keys create --partner partner-app --mode sandbox   # key written once to a 600 file, never printed
 uv run gotime-api keys list | revoke <key_id>
-uv run gotime-api serve --port 8000       # POST /v1/guidance, GET /v1/coverage, /v1/health, /v1/ready
+uv run gotime-api serve --port 8000       # POST /v1/guidance, GET /v1/coverage, /v1/conditions, /v1/health, /v1/ready
 uv run python scripts/load_test.py --key-file <file>   # p50/p95 latency and requests/s
 ```
 
@@ -55,7 +56,7 @@ outside the repo). Settings are in `config/serving.yaml`.
 ### Operations (stage D3)
 
 ```
-uv run gotime-ops scheduler              # forecast schedule: fetch, ingest, quality check, precompute; heartbeats
+uv run gotime-ops scheduler              # forecast schedule: fetch, ingest, quality check, precompute; prepare jobs; heartbeats
 uv run gotime-ops monitor --every 900    # synthetic check of the API; HC_PING_MONITOR
 uv run gotime-ops source-check ecmwf     # live access and format check of one source
 uv run gotime-ops backup | restore       # archive/, meta/, climatology/ <-> GOTIME_BACKUP_TARGET
@@ -144,7 +145,8 @@ curl -s "${H[@]}" localhost:8000/v1/guidance -d '{"location":{"lat":52.37,"lon":
 | `GOTIME_STORAGE_ROOT` | storage root, local path or `s3://...` (default `./data`) |
 | `GOTIME_API_KEYS_FILE` | hashed partner API keys (default `~/.config/gotime/api_keys.json`) |
 | `GOTIME_SERVING_CONFIG` | API settings file (default `config/serving.yaml`) |
-| `HC_PING_INGEST`, `HC_PING_PRECOMPUTE`, `HC_PING_MONITOR` | heartbeat ping URLs (treated as secrets; unset = skipped) |
+| `GOTIME_SERVING_MODE` | `guidance`, `conditions` or `both`: which endpoints the API serves and what `/v1/ready` and the monitor check |
+| `HC_PING_INGEST`, `HC_PING_PRECOMPUTE`, `HC_PING_MONITOR`, `HC_PING_PREPARE` | heartbeat ping URLs (treated as secrets; unset = skipped) |
 | `GOTIME_MONITOR_KEY` | sandbox API key used by the synthetic monitor |
 | `GOTIME_BACKUP_TARGET` | backup folder or `s3://...` |
 

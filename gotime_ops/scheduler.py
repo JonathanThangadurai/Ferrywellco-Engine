@@ -1,5 +1,6 @@
 """The scheduler process: fetch and ingest each forecast cycle when it is published, check data quality,
-then precompute the serving snapshot. Also hourly observations, daily retention and backup.
+then precompute the serving snapshot. Also hourly observations, daily retention and backup, and the
+prepare jobs for /v1/conditions (SMN WRF, CAMS global, climate cache; prepare_jobs.py).
 
 One loop, one job at a time (sources one after another keeps peak memory near the ECMWF decode, ~570 MB).
 State (which cycles are done) lives in <storage root>/ops/scheduler_state.json, so a restart neither
@@ -8,6 +9,7 @@ repeats nor skips work.
 Heartbeats, only on success; on failure the /fail ping carries a short reason:
     HC_PING_INGEST      after a forecast cycle is ingested and passes the quality check
     HC_PING_PRECOMPUTE  after the snapshot is (re)built
+    HC_PING_PREPARE     after a prepare job for /v1/conditions (prepare_jobs.py, own state file)
 """
 
 import json
@@ -22,7 +24,7 @@ from gotime_data.config import filesystem
 from gotime_data.sources import SOURCES
 from gotime_data.store import read_cycles
 
-from . import heartbeat, quality, schedule
+from . import heartbeat, prepare_jobs, quality, schedule
 
 log = logging.getLogger(__name__)
 TICK_S = 30
@@ -135,7 +137,11 @@ def prune_state(state: dict, keep: int = 50) -> None:
         del state["cycles"][key]
 
 
-def tick(now: datetime | None = None) -> None:
+def tick(now: datetime | None = None, started: datetime | None = None) -> None:
+    """One pass: forecast cycle jobs, hourly/daily slot jobs, then the prepare jobs (/v1/conditions).
+
+    `started` (when the process started) lets the prepare jobs run the climate job once per start.
+    """
     now = now or datetime.now(UTC)
     state = load_state()
     for action, job in schedule.due_cycle_jobs(now, state["cycles"]):
@@ -147,13 +153,15 @@ def tick(now: datetime | None = None) -> None:
     run_slot_jobs(now, state)
     prune_state(state)
     save_state(state)
+    prepare_jobs.tick(now, started)
 
 
 def run_forever() -> None:
+    started = datetime.now(UTC)
     log.info("scheduler started")
     while True:
         try:
-            tick()
+            tick(started=started)
         except Exception:
             log.exception("scheduler tick failed")
         time.sleep(TICK_S)

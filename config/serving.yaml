@@ -4,6 +4,13 @@
 # the health engine exists.
 modes: [sandbox]
 
+# Which endpoints this API serves (GOTIME_SERVING_MODE overrides it):
+#   guidance    /v1/guidance and /v1/coverage from the snapshot; /v1/ready checks the snapshot
+#   conditions  /v1/conditions (Argentina test endpoint) from the prepared stores; /v1/ready checks them
+#   both        all of them; /v1/ready checks the snapshot and the prepared stores
+# Endpoints of the other mode answer 404.
+serving_mode: both
+
 # Data age = request time - forecast issue time, in hours. Up to `ok`: ok; up to `degraded`: degraded;
 # older: unavailable (no guidance, 503 data-unavailable).
 # Starting values decided after D2; review after two weeks of logs.
