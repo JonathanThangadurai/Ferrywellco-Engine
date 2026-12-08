@@ -12,6 +12,7 @@ from gotime_data.config import only_location
 from gotime_data.point import ad_hoc_location
 from gotime_data.schema import validate
 from gotime_data.sources import smn_wrf
+from tests.api_support import age_prepared_runs
 
 # The synthetic grids here cover Buenos Aires only, so the quality gate checks that one city.
 pytestmark = pytest.mark.usefixtures("showcase_ba")
@@ -212,4 +213,5 @@ def test_keeps_the_newest_run_plus_one_spare(storage, bucket):
     for run in runs:
         add_run(run)
         prepare(run)
+        age_prepared_runs("smn_wrf")  # published 12 h apart, as in operation
     assert [p.stem for p in prepared.runs("smn_wrf")] == [f"{r:%Y%m%d%H}" for r in runs[1:]]

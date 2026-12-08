@@ -1,4 +1,4 @@
-# GOTime API: partner guide (sandbox, version 0.3.0)
+# GOTime API: partner guide (sandbox, version 0.4.0)
 
 > **Draft.** Request and response fields are still to agree with the partner (`openapi.yaml`; open questions: partner
 > integration). In the sandbox every answer is a **synthetic example, not guidance**: `mode` is
@@ -100,8 +100,10 @@ Authorization: Bearer gt_...
 ```
 
 - `lat`, `lon` (required): rounded to 2 decimals on arrival, like every point. `hours` (optional): 1-72,
-  default 72, counted from the current hour.
+  default 72, counted from the current hour (the hour that contains the time of the request).
 - Covered: mainland Argentina (lat -55.1 to -21.7, lon -73.6 to -53.6). Elsewhere: `422 not-covered`.
+  `coverage` in each response says it per data product: weather and air quality for the whole area, the
+  local climate only for the cities below.
 - **Speed:** normally well under a second. Nothing is downloaded during a request.
 - **Local climate** is prepared for the ERA5 cell (~25 km) of each of these cities: Buenos Aires, Cordoba,
   Rosario, Mendoza, La Plata, Mar del Plata, San Miguel de Tucuman, Salta, Neuquen, Bariloche and Ushuaia.
@@ -120,15 +122,20 @@ Response (shortened):
               "ssrd_wm2": 406.6, "precip_mm": 0.0, "pm25_ugm3": 4.7, "pm10_ugm3": 5.6, "no2_ugm3": 4.8,
               "o3_ugm3": 89.1}, "…"],
   "daily_air": [{"date": "2026-12-05", "pm25_ugm3_max_mean24h": 9.0, "pm10_ugm3_max_mean24h": 9.8,
-                 "no2_ugm3_max_mean24h": 21.2, "o3_ugm3_max_mean8h": 92.0}, "…"],
+                 "no2_ugm3_max_mean24h": 21.2, "o3_ugm3_max_mean8h": 92.0, "n_hours": 24, "complete": true}, "…"],
   "local_climate": {"status": "ok", "season": "Nov-Mar", "first_year": 2006, "last_year": 2025,
                     "t2m_c_daily_mean_p75": 24.9, "t2m_c_daily_mean_p90": 26.5, "t2m_c_daily_mean_p99": 29.3, "…": "…"},
   "pollen": {"status": "not_assessed"},
+  "coverage": {"weather": {"source": "smn_wrf", "area": "argentina_domain"},
+               "air_quality": {"source": "cams_global", "area": "argentina_domain"},
+               "climate": {"source": "era5", "area": "showcase_cities"}},
   "data": {"status": "ok",
            "sources": [{"source": "smn_wrf", "status": "ok", "issue_time": "2026-12-05T12:00:00Z", "forecast_age_h": 8.0,
-                        "run_quality": "passed"},
+                        "run_quality": "passed", "available_from_utc": "2026-12-05T12:00:00Z",
+                        "available_until_utc": "2026-12-08T12:00:00Z"},
                        {"source": "cams_global", "status": "ok", "issue_time": "2026-12-05T00:00:00Z", "forecast_age_h": 20.0,
-                        "run_quality": "passed"},
+                        "run_quality": "passed", "available_from_utc": "2026-12-05T00:00:00Z",
+                        "available_until_utc": "2026-12-10T00:00:00Z"},
                        {"source": "era5", "status": "ok"}],
            "attribution": ["Servicio Meteorologico Nacional (SMN-Arg), WRF deterministic forecast, modified (CC BY 2.5 AR)", "…"]}
 }
@@ -137,11 +144,15 @@ Response (shortened):
 - **Units are in the field names.** `ssrd_wm2` is the mean solar radiation over the hour that starts at
   `time`, and `precip_mm` is the rain in that hour; the other hourly values are at `time`.
 - **Daily air** uses the WHO averaging periods: the highest 24-hour mean of PM2.5, PM10 and NO2 ending on
-  that local date, and the maximum 8-hour mean of O3.
+  that local date, and the maximum 8-hour mean of O3. `n_hours` says how many hours of that date the
+  forecast run has; `complete` is `false` when it has fewer than the whole day (the first or last date of
+  a run), so the value rests on part of the day.
 - **Local climate**: percentiles of the daily mean temperature in the local warm season (Nov-Mar), so
   "warm for here" can be judged.
-- **Missing values are `null`, never 0.** Weather stops after the forecast's 72 hours, so the last hours
-  can have weather `null` and air quality filled.
+- **Missing values are `null`, never 0.** Each source says which hours its forecast run has
+  (`available_from_utc` .. `available_until_utc`, UTC). Weather stops after the run's 72 hours, so the
+  last hours can have weather `null` and air quality filled. Hours after the last hour of every source
+  are left out, so `hourly` can be shorter than `hours`; they are never filled in.
 - **Source status:** `ok`, `degraded` (older forecast) or `unavailable` with a `reason`: `not_prepared` or
   `stale` (our side is not up to date; retry later), `not_covered`, `error`. `data.status` is the worst one.
 - **Run quality:** a forecast run is used only when it arrived complete (every hour, every variable):

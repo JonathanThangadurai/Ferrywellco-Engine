@@ -45,7 +45,7 @@ uv run gotime-api precompute              # after ingest: new serving snapshot i
 uv run gotime-api keys create --partner partner-app --mode sandbox   # key written once to a 600 file, never printed
 uv run gotime-api keys list | revoke <key_id>
 uv run gotime-api serve --port 8000       # POST /v1/guidance, GET /v1/coverage, /v1/conditions, /v1/health, /v1/ready
-uv run python scripts/load_test.py --key-file <file>   # p50/p95 latency and requests/s
+uv run python scripts/load_test.py --key-file <file>   # /v1/conditions, 1/5/10/20 clients: p50/p95, codes
 ```
 
 Three separate processes share only storage: ingest, then precompute (`gotime_engine/`: the protocol where the
@@ -59,9 +59,11 @@ outside the repo). Settings are in `config/serving.yaml`.
 uv run gotime-ops scheduler              # forecast schedule: fetch, ingest, quality check, precompute; prepare jobs; heartbeats
 uv run gotime-ops monitor --every 900    # synthetic check of the API; HC_PING_MONITOR
 uv run gotime-ops climate [--weekly]     # ERA5 climate cache for the showcase cities, 45 min hard budget
+uv run gotime-ops offsite-copy --target <dir or fsspec URL>   # API key records + climate cache, by hand
 uv run gotime-ops source-check ecmwf     # live access and format check of one source
 uv run gotime-ops backup | restore       # archive/, meta/, climatology/ <-> GOTIME_BACKUP_TARGET
 docker compose up -d                     # api, scheduler, climate, monitor, caddy (docs/operations.md)
+deploy/release.sh <commit>               # release: env check, build, start, ready + Newman smoke, rollback
 ```
 
 ADS/CDS (CAMS, ERA5) allow only a few queued requests per dataset; the pipeline sends one request at a time.

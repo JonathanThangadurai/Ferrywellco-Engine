@@ -10,6 +10,7 @@ from gotime_data.config import only_location
 from gotime_data.point import ad_hoc_location
 from gotime_data.schema import validate
 from gotime_data.sources import cams_global
+from tests.api_support import age_prepared_runs
 
 # The synthetic grids here cover Buenos Aires only, so the quality gate checks that one city.
 pytestmark = pytest.mark.usefixtures("showcase_ba")
@@ -86,6 +87,7 @@ def test_keeps_the_newest_run_plus_one_spare(storage, ads):
     runs = [RUN + pd.Timedelta(hours=12 * k) for k in range(3)]
     for run in runs:
         cams_global.prepare(run)
+        age_prepared_runs("cams_global")  # published 12 h apart, as in operation
     assert [p.name for p in prepared.runs("cams_global")] == [f"{r:%Y%m%d%H}" for r in runs[1:]]
 
 

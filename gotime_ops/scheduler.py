@@ -11,6 +11,10 @@ Heartbeats, only on success; on failure the /fail ping carries a short reason:
     HC_PING_PRECOMPUTE  after the snapshot is (re)built
     HC_PING_PREPARE_SMN / _CAMS  after a prepare job for /v1/conditions (prepare_jobs.py, own state file)
 The ERA5 climate cache for /v1/conditions is prepared by a separate process (`gotime-ops climate`).
+
+The serving mode is the switch (GOTIME_SERVING_MODE): the city forecast cycle jobs (ECMWF/CAMS ingest,
+quality check, precompute) and the hourly observations feed /v1/guidance only, so they run only in mode
+guidance or both. In mode conditions the scheduler runs the prepare jobs, the daily retention and backup.
 """
 
 import json
@@ -104,11 +108,11 @@ def fail_cycle(job: schedule.CycleJob, state: dict) -> None:
     heartbeat.ping(heartbeat.INGEST, ok=False, reason=reason)
 
 
-def run_slot_jobs(now: datetime, state: dict) -> None:
-    """Hourly observations and the daily clean and backup, once per slot."""
+def run_slot_jobs(now: datetime, state: dict, observations: bool = True) -> None:
+    """Hourly observations (guidance modes only) and the daily clean and backup, once per slot."""
     slots = state["slots"]
     hour = schedule.observation_slot(now)
-    if hour and slots.get("observations") != hour:
+    if observations and hour and slots.get("observations") != hour:
         slots["observations"] = hour
         for name in schedule.OBSERVATIONS:
             try:
@@ -138,24 +142,32 @@ def prune_state(state: dict, keep: int = 50) -> None:
         del state["cycles"][key]
 
 
+def serves_guidance() -> bool:
+    from gotime_api.settings import load_settings
+
+    return load_settings().serves_guidance
+
+
 def tick(now: datetime | None = None) -> None:
-    """One pass: forecast cycle jobs, hourly/daily slot jobs, then the prepare jobs (/v1/conditions)."""
+    """One pass: forecast cycle jobs (guidance modes only), hourly/daily slot jobs, then the prepare jobs
+    (/v1/conditions)."""
     now = now or datetime.now(UTC)
     state = load_state()
-    for action, job in schedule.due_cycle_jobs(now, state["cycles"]):
+    guidance = serves_guidance()
+    for action, job in schedule.due_cycle_jobs(now, state["cycles"]) if guidance else []:
         if action == "try":
             try_cycle(job, now, state)
         else:
             fail_cycle(job, state)
         save_state(state)
-    run_slot_jobs(now, state)
+    run_slot_jobs(now, state, observations=guidance)
     prune_state(state)
     save_state(state)
     prepare_jobs.tick(now)
 
 
 def run_forever() -> None:
-    log.info("scheduler started")
+    log.info("scheduler started (city forecast cycle jobs: %s)", "on" if serves_guidance() else "off")
     prepare_jobs.recheck_on_start()  # prepared runs on disk against the quality gate
     while True:
         try:

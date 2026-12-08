@@ -5,7 +5,7 @@ One server (4 GB RAM, 40 GB disk, Ubuntu 24.04), five containers from `docker-co
 | container | what it does | memory limit |
 |---|---|---|
 | `api` | `gotime-api serve`, 1 uvicorn worker; serves the snapshot from memory and/or `/v1/conditions` from the prepared stores (serving mode) | 512 MB |
-| `scheduler` | fetch + ingest each forecast cycle when published, data quality check, precompute; hourly observations; daily retention (03:15 UTC) and backup (03:45 UTC); prepare jobs for `/v1/conditions` | 1.5 GB |
+| `scheduler` | serving modes guidance/both: fetch + ingest each forecast cycle when published, data quality check, precompute, hourly observations; every mode: daily retention (03:15 UTC) and backup (03:45 UTC); conditions/both: prepare jobs for `/v1/conditions` | 1.5 GB |
 | `climate` | ERA5 climate cache for the showcase cities, outside the scheduler: once at start, then Monday 04:00 UTC, each run with a hard 45 min budget (`gotime-ops climate --weekly`) | 384 MB |
 | `monitor` | every 15 min: `/v1/ready`, then by serving mode one sandbox `/v1/guidance` and/or `/v1/conditions` for every showcase city with the monitor key | 256 MB |
 | `caddy` | HTTPS (automatic certificates), reverse proxy for `/v1/*`, 8 KB request body limit | 128 MB |
@@ -47,6 +47,11 @@ Secrets are never in the repo. They live in:
 - `/etc/gotime/keys/`: the hashed partner API keys.
 
 ## Schedule (UTC, from the measured publish delays)
+
+The city forecast cycle jobs below (and the hourly observations) feed `/v1/guidance`, so they run only in
+serving mode `guidance` or `both`. In mode `conditions` the serving mode is the switch: the scheduler
+skips them (log line `scheduler started (city forecast cycle jobs: off)`) and runs only the prepare jobs,
+retention and backup.
 
 Each job starts 10 min after the expected publish time and retries every 15 min until its deadline.
 
@@ -148,14 +153,14 @@ docker compose exec scheduler cat /data/ops/prepare_state.json /data/ops/climate
    | prepare climate | 7 days | 1 day |
 
    The longest normal gap between ECMWF cycles is about 7 h (14:37 to 21:44 UTC); each prepare job runs
-   twice a day, the climate job weekly. The scheduler's cycle jobs (ingest, precompute) still run in
-   conditions mode; their checks may stay unset for a showcase (pings are then skipped with a warning).
-9. **Build:** `docker compose build`.
+   twice a day, the climate job weekly. In conditions mode the ingest and precompute jobs do not run;
+   leave those two checks unset for a conditions-only showcase.
+9. **Build:** `docker build -t gotime:current .` (later releases: `deploy/release.sh`, below).
 10. **First keys:** the monitor key and the partner's sandbox key. Each new key is written once to a file only root
     and uid 10001 can read:
     ```
-    docker run --rm -v /etc/gotime/keys:/run/gotime/keys gotime:latest gotime-api keys create --partner monitor --mode sandbox
-    docker run --rm -v /etc/gotime/keys:/run/gotime/keys gotime:latest gotime-api keys create --partner partner-app --mode sandbox
+    docker run --rm -v /etc/gotime/keys:/run/gotime/keys gotime:current gotime-api keys create --partner monitor --mode sandbox
+    docker run --rm -v /etc/gotime/keys:/run/gotime/keys gotime:current gotime-api keys create --partner partner-app --mode sandbox
     ```
     - Put the monitor key into `GOTIME_MONITOR_KEY` in `/etc/gotime/gotime.env`.
     - Send the partner's key over a secure channel (not e-mail in plain text).
@@ -165,13 +170,42 @@ docker compose exec scheduler cat /data/ops/prepare_state.json /data/ops/climate
     the climate cells (first start about 11 min). Follow it with `docker compose logs -f scheduler`. `/v1/ready` turns 200 once what the
     serving mode needs is there.
 12. **Check:** `curl https://<domain>/v1/ready`. Then run the Postman collection with the partner environment
-    (`docs/postman/`) and a sandbox key; the "Sandbox" folder must pass.
+    (`docs/postman/`) and a sandbox key; the "Sandbox" folder (guidance) or the "Conditions (Argentina)"
+    folder (conditions) must pass.
+13. **Smoke key and first release record:** create one more sandbox key for the release smoke test and
+    keep it as `/etc/gotime/smoke_key` (chmod 600, root only), then record the running commit:
+    `deploy/release.sh $(git rev-parse HEAD)` (reuses the image when it exists under that tag; else builds).
 
-## Updating
+## Releases (`deploy/release.sh`)
 
 ```
-cd /opt/gotime && git pull && docker compose build && docker compose up -d
+cd /opt/gotime && deploy/release.sh <commit or tag>    # e.g. a merge commit on main, or v0.4.0
 ```
+
+1. Checks `/etc/gotime/gotime.env`: every name the serving mode and the services need is set (names only;
+   values are never printed). Conditions: `GOTIME_SERVING_MODE`, `COPERNICUS_KEY`, `ADS_URL`, `CDS_URL`;
+   guidance adds the KNMI and OpenAQ keys; caddy needs `GOTIME_DOMAIN`, `ACME_EMAIL`; monitor needs
+   `GOTIME_MONITOR_KEY`. Missing heartbeat URLs are warnings.
+2. Checks out the commit (detached), builds `gotime:<commit>` (or reuses it), starts it with
+   `docker compose up -d`.
+3. Waits for `/v1/ready` (up to `GOTIME_READY_TIMEOUT_S`, default 600 s) and runs the Newman smoke test
+   (folder by serving mode) in a `node:20-alpine` container on the compose network against
+   `http://api:8000`, with the key from `/etc/gotime/smoke_key` (passed in a file, never on a command line).
+4. Success: the image is tagged `gotime:current` (what `docker compose up -d` and a reboot use) and the
+   commit is recorded in `/etc/gotime/release/current` (the one before in `previous`).
+5. Failure: checks out and starts the previous release again, tags it `gotime:current`, waits for ready
+   and exits 1. With no previous release it leaves the new one running and exits 1.
+
+`deploy/release.sh --check-env` checks only the env file; `deploy/release.sh --smoke` checks readiness and
+runs the smoke test against what is running (after a reboot, say).
+
+**What survives container replacement and a reboot:** everything stateful is outside the containers:
+the storage root (`/srv/gotime/data`: prepared stores, climate cache, `ops/` job state), the key records
+(`/etc/gotime/keys`), the env file and release record (`/etc/gotime`), the backups and Caddy's
+certificates (named volumes `caddy_data`, `caddy_config`; `docker compose down` keeps them, `down -v` would
+not). Containers are `restart: unless-stopped` and Docker starts at boot, so a reboot brings back the
+same release (`gotime:current`). CI checks this on every push: release, `docker compose down` and `up`,
+smoke test with the same key, then a release that fails its smoke test and rolls back.
 
 The API reloads the snapshot by itself. A new SandboxEngine version makes the API refuse snapshots built
 by the old version, until the next precompute. To avoid the gap, run
@@ -182,7 +216,7 @@ by the old version, until the next precompute. To avoid the gap, run
 - **Partner API key:** create a new key (step 10), give it to the partner, and once they have switched,
   revoke the old one:
   ```
-  docker run --rm -v /etc/gotime/keys:/run/gotime/keys gotime:latest gotime-api keys revoke <key_id>
+  docker run --rm -v /etc/gotime/keys:/run/gotime/keys gotime:current gotime-api keys revoke <key_id>
   ```
   The API picks up the change within 5 s, with no restart. List keys with `... gotime-api keys list`.
 - **Monitor key:** create a new one, put it in `gotime.env`, `docker compose up -d monitor`, then revoke
@@ -216,6 +250,17 @@ by the old version, until the next precompute. To avoid the gap, run
   rebuilt from the sources; snapshots are rebuilt by precompute.
 - **When:** daily at 03:45 UTC, incrementally, to `/srv/gotime/backup` (`GOTIME_BACKUP_TARGET`). Off-site
   later: set the target to `s3://bucket/prefix` and add `s3fs` to the dependencies.
+- **Off-server copy of the key records and the climate cache** (by hand, not scheduled yet): the hashed
+  API key records (`/etc/gotime/keys/api_keys.json`) and the ERA5 climate cache (hours of CDS queue to
+  fetch again) to a target the operator chooses, a folder or an fsspec URL:
+  ```
+  docker compose run --rm -v /etc/gotime/keys:/run/gotime/keys:ro -v /mnt/offsite:/offsite \
+    scheduler gotime-ops offsite-copy --target /offsite
+  ```
+  It prints counts only. Everything is copied each time (a few hundred KB). An `s3://bucket/prefix` target
+  needs `s3fs` in the image (not added yet) and AWS credentials in the environment. Restore: copy
+  `api_keys/api_keys.json` back to `/etc/gotime/keys/` (owner uid 10001, chmod 600) and `era5_climate/*`
+  to `/srv/gotime/data/static/era5_climate/`.
 - **Restore:**
   ```
   docker compose stop scheduler
@@ -227,9 +272,50 @@ by the old version, until the next precompute. To avoid the gap, run
 - **Roll back a snapshot:** write an older id (`ls /srv/gotime/data/serving/sandbox/`) into
   `/srv/gotime/data/serving/sandbox/CURRENT`. The API switches within 30 s.
 
+## Run consistency (`/v1/conditions`)
+
+Guarantees, each covered by a test (`tests/test_conditions.py`, "one generation per source"):
+
+- **One generation per source per request.** The request resolves the newest run of SMN WRF and of CAMS
+  global once (`prepared.newest`) and reads that run only: data, `issue_time`, `run_quality`, available
+  hours and `rejected_run` all refer to it, even when a newer run is published during the request. An SMN
+  run is one file opened once; a CAMS run's two files are opened together, once.
+- **Publishing never changes a run in place.** A run is written under `<run>.partial` and renamed when it
+  passes the gate; a run that is already published is never written again (`prepare` returns it as is).
+- **Retention never deletes a run that is being read.** Two runs are kept per source. An older run is
+  deleted only when the run that replaced it as the newest was published more than 10 min ago
+  (`prepared.RETENTION_GRACE_S`); a request reads its run within a second. A run kept for that reason is
+  deleted at the next prepare. Files already open stay readable after deletion (Linux keeps an open file).
+- **Exception:** at scheduler start, a run that fails the quality gate again is removed at once (it must
+  not be served); a request that has already opened it finishes with the data it read.
+- The climate cache files are replaced whole (write, then rename), so a reader sees the old or the new
+  file, never half of one.
+
+## Load test (`scripts/load_test.py`)
+
+Run on the server while a prepare job runs (SMN 05:00 / 17:00 UTC, CAMS 00:00 / 12:00 UTC; or start one
+by hand with `docker compose exec scheduler gotime-data prepare smn_wrf`):
+
+```
+docker run --rm -v /etc/gotime/keys:/run/gotime/keys gotime:current \
+  gotime-api keys create --partner load-test --mode sandbox --rate-per-minute 100000
+uv run python scripts/load_test.py --url https://<domain> --key-file <new_key file>   # or from a laptop
+docker run --rm -v /etc/gotime/keys:/run/gotime/keys gotime:current gotime-api keys revoke <key_id>
+```
+
+It runs 1, 5, 10 and 20 concurrent clients, each with the showcase city centres repeated and with spread
+points across Argentina (`--requests` per level, default 200), and prints p50/p95/max latency, requests per
+second and the status codes (errors by code; exit code 1 when any request was not 2xx). Revoke the load-test
+key afterwards.
+
 ## Logs and metrics
 
 - All containers log JSON lines to stdout (`docker compose logs`). Each is limited to 5 × 20 MB per container.
+- **No query strings, coordinates, keys or client addresses in any log.** The API's request line has the
+  route without the query (tested); uvicorn's access log is off. Caddy writes no access log, and its own
+  log (stderr, level WARN) has `request>uri`, headers and client addresses removed by an explicit `log`
+  block in `deploy/Caddyfile` (CI sends a request with coordinates and a key through Caddy and checks the
+  log).
 - **API:**
   - One `request` line per request: request_id, key_id, route, status, problem code, latency_ms,
     location_id, distance_km, snapshot_id. Never coordinates, keys or IPs.

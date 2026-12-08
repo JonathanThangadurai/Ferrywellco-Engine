@@ -1,7 +1,7 @@
 {
   "info": {
     "_postman_id": "5f8e2b8e-6a1d-4f7e-9c1b-2d7f3c4a9b10",
-    "name": "GOTime API 0.3.0 (sandbox)",
+    "name": "GOTime API 0.4.0 (sandbox)",
     "description": "GOTime API sandbox requests (docs/partner-guide.md). Responses in the sandbox are synthetic examples, not guidance. The folder 'Conditions (Argentina)' calls GET /v1/conditions; a tester who only has that endpoint runs only that folder. The folder 'Test environment only' needs the CI test setup (fixed clocks, a revoked key).",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
@@ -360,7 +360,11 @@
                   "pm.test(\"data ok (fixed test clock or freshly prepared stores)\", () => { if (pm.environment.get(\"expectFresh\") === \"true\") pm.expect(b.data.status).to.eql(\"ok\"); });",
                   "pm.test(\"grid points with distance\", () => { const s = b.location.grid_points.map(g => g.source); pm.expect(s).to.include(\"smn_wrf\"); pm.expect(s).to.include(\"cams_global\"); b.location.grid_points.forEach(g => pm.expect(g.distance_km).to.be.a(\"number\")); });",
                   "pm.test(\"SMN grid point within 5 km\", () => { const g = b.location.grid_points.find(g => g.source === \"smn_wrf\"); if (g) pm.expect(g.distance_km).to.be.below(5); });",
-                  "pm.test(\"daily air, WHO periods\", () => pm.expect(b.daily_air[0]).to.have.all.keys(\"date\", \"pm25_ugm3_max_mean24h\", \"pm10_ugm3_max_mean24h\", \"no2_ugm3_max_mean24h\", \"o3_ugm3_max_mean8h\"));",
+                  "pm.test(\"daily air, WHO periods, hours behind each value\", () => pm.expect(b.daily_air[0]).to.have.all.keys(\"date\", \"pm25_ugm3_max_mean24h\", \"pm10_ugm3_max_mean24h\", \"no2_ugm3_max_mean24h\", \"o3_ugm3_max_mean8h\", \"n_hours\", \"complete\"));",
+                  "pm.test(\"daily complete = whole local date\", () => b.daily_air.forEach(d => pm.expect(d.complete).to.eql(d.n_hours === 24)));",
+                  "pm.test(\"coverage per data product\", () => pm.expect(b.coverage).to.eql({weather: {source: \"smn_wrf\", area: \"argentina_domain\"}, air_quality: {source: \"cams_global\", area: \"argentina_domain\"}, climate: {source: \"era5\", area: \"showcase_cities\"}}));",
+                  "pm.test(\"available hours per forecast source\", () => b.data.sources.filter(s => s.source !== \"era5\" && s.status !== \"unavailable\").forEach(s => { pm.expect(s.available_from_utc).to.match(/Z$/); pm.expect(s.available_until_utc >= s.available_from_utc).to.be.true; }));",
+                  "pm.test(\"no hour after the last available hour\", () => { const until = Math.max(...b.data.sources.filter(s => s.available_until_utc).map(s => Date.parse(s.available_until_utc))); b.hourly.forEach(h => pm.expect(Date.parse(h.time)).to.be.at.most(until)); });",
                   "pm.test(\"local climate\", () => { pm.expect(b.local_climate.status).to.eql(\"ok\"); pm.expect(b.local_climate.season).to.eql(\"Nov-Mar\"); });",
                   "pm.test(\"attribution includes SMN\", () => pm.expect(b.data.attribution.join(\" \")).to.include(\"CC BY 2.5 AR\"));",
                   "pm.test(\"no ETag\", () => pm.expect(pm.response.headers.has(\"ETag\")).to.be.false);",

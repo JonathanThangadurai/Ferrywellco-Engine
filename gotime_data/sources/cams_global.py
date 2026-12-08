@@ -236,6 +236,9 @@ def prepare(run: pd.Timestamp | None = None, now=None) -> Path:
     (prepared.QualityFailed); the previous run stays in use. Keeps the newest run plus one spare.
     """
     run = utc(run) if run is not None else latest_run(now)
+    if done := prepared.published(NAME, run):  # never rewrite a run a request may be reading
+        log.info("CAMS global %s already prepared", run)
+        return done
     fetch_lsm(run)
     folder = prepared.store_dir(NAME) / f"{run:%Y%m%d%H}"
     partial = folder.with_name(folder.name + ".partial")
@@ -264,9 +267,7 @@ def prepare(run: pd.Timestamp | None = None, now=None) -> Path:
         shutil.rmtree(partial)  # the next try downloads the run again
     prepared.gate(NAME, run, problems)
     mark_passed(partial)
-    if folder.exists():
-        shutil.rmtree(folder)
-    os.replace(partial, folder)
+    os.replace(partial, folder)  # the folder does not exist yet (checked above)
     size = sum(f.stat().st_size for f in folder.iterdir()) / 1e6
     log.info("CAMS global %s prepared for Argentina: %.1f MB", run, size)
     prepared.remove_old(NAME)
@@ -342,9 +343,10 @@ def _near(ds, loc: dict):
     return grid.crop(ds, [loc["lat"] - h, loc["lat"] + h, loc["lon"] - h, loc["lon"] + h])
 
 
-def read_point(loc_id: str, loc: dict, now=None) -> Batch:
-    """Rows for one location from the newest prepared run; land cell from the CAMS land-sea mask."""
-    folder, run = prepared.newest(NAME, MAX_AGE, now)
+def read_point(loc_id: str, loc: dict, now=None, store: tuple | None = None) -> Batch:
+    """Rows for one location from one prepared run: `store` (folder, run time) as resolved by the caller,
+    else the newest. Land cell from the CAMS land-sea mask. Both files are opened together, once."""
+    folder, run = store or prepared.newest(NAME, MAX_AGE, now)
     if not in_box(loc):
         raise prepared.OutsideDomain("outside the prepared Argentina box")
     with (

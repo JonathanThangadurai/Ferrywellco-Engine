@@ -94,3 +94,70 @@ jobs:
       - name: Container logs
         if: failure()
         run: for c in api8001 api8002 api8003; do echo "== $c"; docker logs "$c" | tail -50; done
+
+  release:
+    name: Release script, restart and privacy (Docker Compose)
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GOTIME_ETC: ${{ runner.temp }}/etc
+      GOTIME_DATA: ${{ runner.temp }}/data
+      GOTIME_RELEASE_SERVICES: api
+      GOTIME_READY_TIMEOUT_S: "180"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.9.26"
+      - run: uv sync --frozen --no-dev
+      - name: Server folders as on the server (fixture data; throwaway values, CI only)
+        run: |
+          mkdir -p "$GOTIME_ETC/keys" "$GOTIME_DATA/ops"
+          cp -r tests/fixtures/e2e/. "$GOTIME_DATA/"
+          echo '{"jobs": {}}' > "$GOTIME_DATA/ops/prepare_state.json"
+          printf '%s\n' GOTIME_SERVING_MODE=conditions GOTIME_ENV=test GOTIME_TEST_NOW=2026-11-19T10:00:00+00:00 \
+            COPERNICUS_KEY=ci-unused ADS_URL=https://ads.invalid CDS_URL=https://cds.invalid > "$GOTIME_ETC/gotime.env"
+          GOTIME_API_KEYS_FILE="$GOTIME_ETC/keys/api_keys.json" uv run gotime-api keys create --partner smoke > /dev/null
+          mv "$GOTIME_ETC"/keys/new_key_*.txt "$GOTIME_ETC/smoke_key"
+          echo "::add-mask::$(cat "$GOTIME_ETC/smoke_key")"
+          sudo chown -R 10001 "$GOTIME_ETC/keys"
+      - name: Release HEAD (build, start, ready, Newman smoke)
+        run: deploy/release.sh HEAD
+      - name: Containers replaced (compose down/up) keep data, key records and job state
+        run: |
+          docker compose down
+          docker compose up -d api
+          test "$(docker inspect -f '{{.Config.Image}}' "$(docker compose ps -q api)")" = gotime:current
+          test -f "$GOTIME_DATA/ops/prepare_state.json"
+          deploy/release.sh --smoke
+      - name: A release that fails its smoke test rolls back to the previous release
+        run: |
+          first="$(git rev-parse HEAD)"
+          git -c user.name=ci -c user.email=ci@example.invalid commit --quiet --allow-empty -m "ci: second release"
+          echo "gt_00000000_not-a-key" > "$RUNNER_TEMP/bad_key"
+          if GOTIME_SMOKE_KEY_FILE="$RUNNER_TEMP/bad_key" deploy/release.sh HEAD; then
+            echo "the release should have failed"; exit 1
+          fi
+          test "$(cat "$GOTIME_ETC/release/current")" = "$first"
+          test "$(git rev-parse HEAD)" = "$first"
+          test "$(docker inspect -f '{{.Config.Image}}' "$(docker compose ps -q api)")" = "gotime:${first:0:12}"
+          deploy/release.sh --smoke
+      - name: Caddy logs no query strings, keys or client addresses
+        run: |
+          docker run -d --name caddy-privacy -p 8080:8080 -e GOTIME_DOMAIN=:8080 -e ACME_EMAIL=ops@example.invalid \
+            -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.11.9-alpine
+          for i in $(seq 1 20); do curl -s -o /dev/null localhost:8080 && break; sleep 1; done
+          code="$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer gt_ci_secretvalue' \
+            'http://localhost:8080/v1/conditions?lat=-34.6037&lon=-58.3816')"
+          test "$code" = 502  # no api behind it: Caddy logs an error about this request
+          sleep 1
+          docker logs caddy-privacy > caddy.log 2>&1
+          cat caddy.log
+          grep -q '"status":502' caddy.log
+          if grep -E '34\.6037|58\.3816|lat=|secretvalue|Authorization|remote_ip|client_ip' caddy.log; then
+            echo "Caddy logged request details"; exit 1
+          fi
+      - name: Container logs
+        if: failure()
+        run: docker compose logs --tail 80 || true

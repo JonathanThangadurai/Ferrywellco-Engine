@@ -295,3 +295,16 @@ def synthetic_climate_cache(points=None) -> None:
             "synthetic": True,
         }
         climate.cache_file(cache, clat, clon).write_text(json.dumps(entry, indent=1))
+
+
+def age_prepared_runs(source: str, hours: float = 12) -> None:
+    """Move the publish time (mtime) of every prepared run back, as if the runs were published hours ago
+    (retention keeps a replaced run for prepared.RETENTION_GRACE_S after its successor was published)."""
+    import os
+    import time
+
+    from gotime_data import prepared
+
+    t = time.time() - hours * 3600
+    for path in prepared.runs(source):
+        os.utime(path, (t, t))
