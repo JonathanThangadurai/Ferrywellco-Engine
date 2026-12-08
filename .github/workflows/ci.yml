@@ -101,8 +101,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
-      GOTIME_ETC: ${{ runner.temp }}/etc
-      GOTIME_DATA: ${{ runner.temp }}/data
       GOTIME_RELEASE_SERVICES: api
       GOTIME_READY_TIMEOUT_S: "180"
     steps:
@@ -113,6 +111,8 @@ jobs:
       - run: uv sync --frozen --no-dev
       - name: Server folders as on the server (fixture data; throwaway values, CI only)
         run: |
+          export GOTIME_ETC="$RUNNER_TEMP/etc" GOTIME_DATA="$RUNNER_TEMP/data"
+          { echo "GOTIME_ETC=$GOTIME_ETC"; echo "GOTIME_DATA=$GOTIME_DATA"; } >> "$GITHUB_ENV"
           mkdir -p "$GOTIME_ETC/keys" "$GOTIME_DATA/ops"
           cp -r tests/fixtures/e2e/. "$GOTIME_DATA/"
           echo '{"jobs": {}}' > "$GOTIME_DATA/ops/prepare_state.json"
