@@ -11,7 +11,8 @@ a single grid point needs the whole field (measured 5 Dec 2026: a 72 h lookup by
 
 prepare()      download the 73 hourly files one at a time (each raw file deleted right after it is
                cropped), keep our five variables, crop to mainland Argentina and write one NetCDF per
-               run with 64 x 64 point tiles holding all 73 hours. Keeps the newest run plus one spare.
+               run with 64 x 64 point tiles holding all 73 hours. Published only when complete (quality
+               gate, see prepare). Keeps the newest run plus one spare.
 read_point()   rows for one location from the newest prepared run: reads one tile per variable.
                No prepared run, or one older than MAX_AGE, raises NotPrepared / Stale so the caller
                can fall back to ECMWF.
@@ -22,6 +23,7 @@ the file time (its long_name says "Accumulated", but the values are per hour), a
 accumulated since the run start; both are stored at the START of their hour, as for KNMI and ERA5.
 """
 
+import json
 import logging
 import os
 import shutil
@@ -64,6 +66,12 @@ def store_path(run: pd.Timestamp) -> Path:
     return prepared.store_dir(NAME) / f"{run:%Y%m%d%H}.nc"
 
 
+def run_complete(run: pd.Timestamp) -> bool:
+    """The run's last hourly file (lead MAX_LEAD) is in the bucket: SMN uploads the hours in order."""
+    with httpx.Client(timeout=30, follow_redirects=True) as http:
+        return http.head(BASE_URL + file_path(utc(run), MAX_LEAD)).status_code == 200
+
+
 def latest_run(http: httpx.Client, now=None) -> pd.Timestamp:
     """Newest 00z or 12z run whose last hourly file is in the bucket (look back 48 h)."""
     base = pd.Timestamp(now or now_utc()).floor("12h")
@@ -95,78 +103,107 @@ def prepare(run: pd.Timestamp | None = None, now=None, max_lead: int = MAX_LEAD)
     """Download one run once and write the tiled Argentina store. Returns the store file.
 
     Memory: one raw file is open at a time; the final file is assembled one variable at a time
-    (about 150 MB for 73 hours of the crop). A file that cannot be downloaded leaves its hour
-    missing (NaN, recorded in the attrs); the run is still written.
+    (about 150 MB for 73 hours of the crop).
+
+    Quality gate: the run is published only when all hourly files arrived with all VARIABLES and every
+    variable has values in every hour. Otherwise nothing is published (the previous run stays in use),
+    the rejection is recorded in status.json and prepared.QualityFailed is raised, so the scheduler retries.
     """
     work = raw_dir() / NAME
     with httpx.Client(timeout=300, follow_redirects=True) as http:
         run = utc(run) if run is not None else latest_run(http, now)
         work = work / f"{run:%Y%m%d%H}"
         work.mkdir(parents=True, exist_ok=True)
-        leads, missing, downloaded = list(range(max_lead + 1)), [], 0
+        leads, missing, problems, downloaded = list(range(max_lead + 1)), [], [], 0
         ys = xs = lat = lon = None
-        for lead in leads:
-            raw = work / f"{lead:03d}.nc"
-            try:
-                downloaded += download(http, run, lead, raw)
-            except (httpx.HTTPError, OSError) as exc:
-                log.error("SMN WRF %s lead %d missing: %s", run, lead, exc)
-                missing.append(lead)
-                continue
-            try:
-                with h5py.File(raw, "r") as f:
-                    if ys is None:  # lat/lon are the same in every file: read them once per run
-                        ys, xs = crop_slices(f["lat"][:], f["lon"][:])
-                        lat, lon = f["lat"][ys, xs], f["lon"][ys, xs]
-                    np.savez(work / f"{lead:03d}.npz", **{v: f[v][0, ys, xs] for v in VARIABLES})
-            finally:
-                raw.unlink()  # never keep the 30+ MB raw file
-            log.info("SMN WRF %s lead %d prepared", run, lead)
-    if ys is None:
-        shutil.rmtree(work)
-        raise RuntimeError(f"SMN WRF {run}: no hourly file could be downloaded")
-    target = write_store(work, run, leads, missing, ys, xs, lat, lon, downloaded)
-    shutil.rmtree(work)
+        try:
+            for lead in leads:
+                raw = work / f"{lead:03d}.nc"
+                try:
+                    downloaded += download(http, run, lead, raw)
+                except (httpx.HTTPError, OSError) as exc:
+                    log.error("SMN WRF %s lead %d missing: %s", run, lead, type(exc).__name__)
+                    missing.append(lead)
+                    continue
+                try:
+                    with h5py.File(raw, "r") as f:
+                        absent = [v for v in VARIABLES if v not in f]
+                        if absent:
+                            problems.append(f"lead {lead}: variables missing: {', '.join(absent)}")
+                            continue
+                        if ys is None:  # lat/lon are the same in every file: read them once per run
+                            ys, xs = crop_slices(f["lat"][:], f["lon"][:])
+                            lat, lon = f["lat"][ys, xs], f["lon"][ys, xs]
+                        np.savez(work / f"{lead:03d}.npz", **{v: f[v][0, ys, xs] for v in VARIABLES})
+                finally:
+                    raw.unlink()  # never keep the 30+ MB raw file
+                log.info("SMN WRF %s lead %d prepared", run, lead)
+            if missing:
+                problems.insert(0, f"{len(missing)} of {len(leads)} hourly files missing")
+            target = None
+            if not problems:
+                target, problems = write_store(work, run, leads, ys, xs, lat, lon, downloaded)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    prepared.gate(NAME, run, problems)
     store_mb = target.stat().st_size / 1e6
     log.info("SMN WRF %s: %.1f MB downloaded, store %.1f MB", run, downloaded / 1e6, store_mb)
     prepared.remove_old(NAME)
     return target
 
 
-def write_store(work, run, leads, missing, ys, xs, lat, lon, downloaded) -> Path:
-    """Assemble the per-hour crops into one tiled NetCDF, one variable at a time."""
+def empty_hours(data: np.ndarray) -> list[int]:
+    """Indexes along the first axis (hours) where the field has no finite value at all."""
+    return [int(k) for k in np.where(~np.isfinite(data).reshape(len(data), -1).any(axis=1))[0]]
+
+
+def write_store(work, run, leads, ys, xs, lat, lon, downloaded) -> tuple[Path | None, list[str]]:
+    """Assemble the per-hour crops into one tiled NetCDF, one variable at a time.
+
+    Returns (store file, []) when every variable has values in every hour; otherwise (None, problems)
+    and nothing is published.
+    """
     target = store_path(run)
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_suffix(".nc.partial")
     ny, nx = lat.shape
     tile = (len(leads), min(TILE, ny), min(TILE, nx))
-    with h5py.File(partial, "w") as out:
-        out.attrs.update(
-            {
-                "source": NAME,
-                "run": run.isoformat(),
-                "prepared_utc": pd.Timestamp(now_utc()).isoformat(),
-                "y0": ys.start,
-                "x0": xs.start,
-                "missing_leads": np.asarray(missing, dtype="int32"),
-                "bytes_downloaded": downloaded,
-                "attribution": ATTRIBUTION,
-            }
-        )
-        out["lead"] = np.asarray(leads, dtype="int32")
-        for name, values in (("lat", lat), ("lon", lon)):
-            out.create_dataset(name, data=values, chunks=tile[1:], compression="gzip", compression_opts=4)
-        for var in VARIABLES:
-            data = np.full((len(leads), ny, nx), np.nan, dtype="float32")
-            for k, lead in enumerate(leads):
-                part = work / f"{lead:03d}.npz"
-                if part.exists():
-                    with np.load(part) as z:
+    problems = []
+    try:
+        with h5py.File(partial, "w") as out:
+            out.attrs.update(
+                {
+                    "source": NAME,
+                    "run": run.isoformat(),
+                    "prepared_utc": pd.Timestamp(now_utc()).isoformat(),
+                    "y0": ys.start,
+                    "x0": xs.start,
+                    "missing_leads": np.asarray([], dtype="int32"),
+                    "bytes_downloaded": downloaded,
+                    "attribution": ATTRIBUTION,
+                }
+            )
+            out["lead"] = np.asarray(leads, dtype="int32")
+            for name, values in (("lat", lat), ("lon", lon)):
+                out.create_dataset(name, data=values, chunks=tile[1:], compression="gzip", compression_opts=4)
+            for var in VARIABLES:
+                data = np.empty((len(leads), ny, nx), dtype="float32")
+                for k, lead in enumerate(leads):
+                    with np.load(work / f"{lead:03d}.npz") as z:
                         data[k] = z[var]
-            out.create_dataset(var, data=data, chunks=tile, compression="gzip", compression_opts=4)
-            del data
-    os.replace(partial, target)  # a half-written run is never visible
-    return target
+                empty = empty_hours(data)
+                if empty:
+                    problems.append(f"{var}: no values in {len(empty)} hour(s), first lead {leads[empty[0]]}")
+                    continue
+                out.create_dataset(var, data=data, chunks=tile, compression="gzip", compression_opts=4)
+                del data
+            out.attrs["quality"] = json.dumps(prepared.passed(len(leads), VARIABLES))
+        if problems:
+            return None, problems
+        os.replace(partial, target)  # a half-written or rejected run is never visible
+        return target, []
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def nearest_point(lat2d, lon2d, lat: float, lon: float) -> tuple[int, int, float]:

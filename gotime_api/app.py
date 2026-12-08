@@ -4,6 +4,9 @@
 run the expensive part of an engine (docs/api-design.md). /v1/conditions (Argentina test endpoint) reads
 the prepared stores and the climate cache (conditions.py). Logic lives in guidance.py, locations.py,
 freshness.py and conditions.py.
+
+settings.serving_mode (guidance | conditions | both) decides which of these routes exist (the others
+answer 404) and what /v1/ready checks: the snapshot, the prepared stores, or both.
 """
 
 import logging
@@ -22,7 +25,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .auth import KeyRecord, KeyStore
 from .conditions import build as build_conditions
-from .conditions import parse_query
+from .conditions import parse_query, prepared_ready
 from .guidance import coverage, etag, handle, max_age_s
 from .logs import ACCESS, setup_logging
 from .metrics import Metrics
@@ -49,7 +52,9 @@ def create_app(
     keys = keys or KeyStore(settings.keys_file, settings.keys_reload_s)
     limiter = RateLimiter()
     metrics = Metrics()
-    if stores is None:
+    if not settings.serves_guidance:
+        stores = {}  # conditions only: no snapshot is loaded or needed
+    elif stores is None:
         stores = {mode: SnapshotStore(mode) for mode in settings.modes}
         for store in stores.values():
             store.reload()
@@ -76,7 +81,7 @@ def create_app(
 
     app = FastAPI(
         title="GOTime API",
-        version="0.2.0",
+        version="0.3.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -160,7 +165,16 @@ def create_app(
 
     @app.get("/v1/ready")
     def ready():
+        """503 unless what this serving mode needs is there: a recent snapshot, prepared stores, or both."""
         now = clock()
+        body = {"status": "ready", "serving_mode": settings.serving_mode}
+        if settings.serves_guidance:
+            body |= snapshot_ready(now)
+        if settings.serves_conditions:
+            body["prepared"] = prepared_ready(now)
+        return body
+
+    def snapshot_ready(now: datetime) -> dict:
         ages = []
         for mode in settings.modes:
             loaded = stores[mode].current if mode in stores else None
@@ -176,7 +190,17 @@ def create_app(
                 )
             ages.append((age, loaded.id))
         age, sid = max(ages)
-        return {"status": "ready", "snapshot_id": sid, "snapshot_age_s": int(max(age, 0))}
+        return {"snapshot_id": sid, "snapshot_age_s": int(max(age, 0))}
+
+    if settings.serves_guidance:
+        add_guidance_routes(app, authorise, read_body, settings, clock)
+    if settings.serves_conditions:
+        add_conditions_route(app, check_key, settings, clock)
+    return app
+
+
+def add_guidance_routes(app: FastAPI, authorise, read_body, settings: Settings, clock) -> None:
+    """/v1/coverage and /v1/guidance (serving modes guidance and both)."""
 
     @app.get("/v1/coverage")
     def get_coverage(request: Request):
@@ -198,16 +222,21 @@ def create_app(
             return Response(status_code=304, headers=headers)
         return JSONResponse(body, headers=headers)
 
+
+def add_conditions_route(app: FastAPI, check_key, settings: Settings, clock) -> None:
+    """/v1/conditions (serving modes conditions and both)."""
+
     @app.get("/v1/conditions")
     def get_conditions(request: Request):
-        """Sync on purpose: FastAPI runs it in a worker thread (a new climate cell can take ~40 s)."""
+        """Sync on purpose: FastAPI runs it in a worker thread (it reads files, ~0.15 s).
+
+        No ETag and no 304: the answer changes with the clock and the prepared stores, not with a snapshot.
+        """
         check_key(request)
         lat, lon, hours = parse_query(request.query_params)
         body, fields = build_conditions(lat, lon, hours, settings, clock(), request.state.request_id)
         request.state.log.update(fields)
         return JSONResponse(body, headers={"Cache-Control": "private, max-age=300"})
-
-    return app
 
 
 def add_local_docs(app: FastAPI) -> None:

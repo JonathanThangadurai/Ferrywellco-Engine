@@ -228,9 +228,13 @@ humidity, wind and pollution). The chosen cell and the method are written to the
 ## 11. Argentina: point lookup (`gotime-data point LAT LON`)
 
 Built 5 Dec 2026 as an on-demand lookup: give a GPS position, get the hourly metrics. SMN WRF and CAMS global
-are prepared beforehand once per run (`gotime-data prepare smn_wrf`, `gotime-data prepare cams_global`; manual
-for now, scheduler jobs follow when there is a server). ERA5 percentiles are cached per cell after the first
-request. OpenAQ is fetched live per lookup into a temporary folder.
+are prepared beforehand once per run (`gotime-data prepare smn_wrf`, `gotime-data prepare cams_global`; the
+scheduler runs them twice a day, docs/operations.md). ERA5 percentiles are cached per cell: by
+`gotime-data prepare climate` for the cities in `config/climate_cities.yaml` (scheduler: on start and weekly),
+and by the command line point lookup after its first request. `GET /v1/conditions` only reads the cache.
+Quality gate (since 8 Dec 2026): an SMN or CAMS run is published only with every hour and every required
+variable; an incomplete run is rejected and recorded in `<root>/prepared/<source>/status.json`, and the
+previous run stays in use. OpenAQ is fetched live per lookup into a temporary folder.
 Verified live on 5 Dec 2026 ([live, 5 Dec 2026] below).
 
 | Need | Source | Grid / reach | Role |
@@ -316,7 +320,8 @@ CAMS global is coarse: one cell covers most of greater Buenos Aires, so air valu
 - **Cache**: the result per ERA5 0.25 deg cell is kept permanently in `<root>/static/era5_climate/<lat>_<lon>.json`
   with the years and time zone used (Buenos Aires: `-34.50_-58.50.json`, 2006-2025). A later lookup in the same
   cell and time zone reads it (status `ok (cache hit)`). The point's cell is predicted by rounding to 0.25 deg; a
-  point exactly halfway between cells may miss the cache and is fetched again (only slower). Not refreshed when a
+  point exactly halfway between cells may miss the cache and is fetched again (only slower). `prepare climate` fetches
+  a cell again when its `last_year` is older than the newest complete year; the point lookup does not refresh when a
   new year completes (the years are recorded in the file).
 - We report the 75th, 90th and 99th percentiles of the daily mean temperature (local days) in the local warm season:
   May-Sep in the north, **Nov-Mar in the south**. Licence CC BY 4.0 (Copernicus Climate Change Service).

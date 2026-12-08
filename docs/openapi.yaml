@@ -1,15 +1,18 @@
 openapi: 3.1.0
 info:
   title: GOTime API
-  version: 0.2.0
+  version: 0.3.0
   description: |
     DRAFT. Request and response fields are a draft, to agree with the partner. Guidance fields (window,
     intensity_hint, indoor_alternative, reasons) are also a draft, to agree with the health engine.
 
     GOTime gives wellness guidance on when and how to be active outside. It is not a health service.
     Answers come from a snapshot computed once per forecast cycle (see docs/api-design.md).
-    /conditions (0.2.0, test endpoint, Argentina only) returns the data behind guidance for one point:
+    /conditions (test endpoint, Argentina only, since 0.2.0) returns the data behind guidance for one point:
     hourly weather and air quality, daily air means and the local climate, from prepared stores.
+    0.3.0: /ready follows the serving mode (guidance | conditions | both) and reports `serving_mode`; the
+    endpoints of the other mode answer 404. /conditions never fetches the local climate during a request
+    (uncached cell: `local_climate.reason = not_prepared`) and reports `run_quality` and `rejected_run`.
 
     Conventions:
     - Units are in field names (`distance_km`, `duration_min`, `forecast_age_h`).
@@ -52,6 +55,7 @@ paths:
         '304': {description: Not modified (same snapshot and request)}
         '400': {$ref: '#/components/responses/Problem'}
         '401': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/NotServed'}
         '413': {$ref: '#/components/responses/Problem'}
         '422': {$ref: '#/components/responses/Problem'}
         '429': {$ref: '#/components/responses/ProblemRetry'}
@@ -79,6 +83,7 @@ paths:
               schema: {$ref: '#/components/schemas/CoverageResponse'}
         '304': {description: Not modified (same snapshot)}
         '401': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/NotServed'}
         '429': {$ref: '#/components/responses/ProblemRetry'}
         '503': {$ref: '#/components/responses/ProblemRetry'}
 
@@ -89,9 +94,12 @@ paths:
       description: |
         Mainland Argentina only (lat -55.1..-21.7, lon -73.6..-53.6); elsewhere 422 not-covered.
         Weather from the SMN WRF 4 km forecast, air quality from CAMS global (0.4 deg), local climate from ERA5.
-        Reads data prepared once per forecast run; a source that is not prepared or too old is listed as
-        `unavailable` in `data.sources` and its values are null. The first request in a new ERA5 0.25 deg cell
-        can take 30-40 s (the climate is fetched once, then cached). Pollen is not assessed.
+        Test endpoint, not production. Reads only data prepared beforehand (forecast runs twice a day, the
+        local climate per ERA5 0.25 deg cell for a list of cities); it never starts a download. A source that
+        is not prepared or too old is listed as `unavailable` in `data.sources` and its values are null; a
+        point whose climate cell is not prepared gets `local_climate.status = unavailable`,
+        `reason = not_prepared`. No ETag (no 304). Pollen is not assessed. Served only when the API's
+        serving mode is `conditions` or `both` (404 otherwise).
       parameters:
         - $ref: '#/components/parameters/RequestId'
         - name: lat
@@ -122,6 +130,7 @@ paths:
               schema: {$ref: '#/components/schemas/ConditionsResponse'}
         '400': {$ref: '#/components/responses/Problem'}
         '401': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/NotServed'}
         '422': {$ref: '#/components/responses/Problem'}
         '429': {$ref: '#/components/responses/ProblemRetry'}
         '500': {$ref: '#/components/responses/Problem'}
@@ -146,7 +155,11 @@ paths:
   /ready:
     get:
       operationId: getReady
-      summary: Readiness; a valid snapshot is loaded (no auth)
+      summary: Readiness for the serving mode (no auth)
+      description: |
+        Serving mode `guidance`: a snapshot is loaded and recent (snapshot_id, snapshot_age_s).
+        Serving mode `conditions`: the SMN WRF and CAMS global prepared stores each have a run within their
+        maximum age (prepared). Serving mode `both`: all of it. 503 otherwise.
       security: []
       responses:
         '200':
@@ -155,12 +168,23 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [status, snapshot_id, snapshot_age_s]
+                required: [status, serving_mode]
                 additionalProperties: false
                 properties:
                   status: {type: string, enum: [ready]}
+                  serving_mode: {type: string, enum: [guidance, conditions, both]}
                   snapshot_id: {type: string, examples: ['20261119T06Z-3fa9c2d1']}
                   snapshot_age_s: {type: integer, minimum: 0}
+                  prepared:
+                    type: object
+                    description: Newest prepared run per forecast source (serving modes conditions and both).
+                    additionalProperties:
+                      type: object
+                      additionalProperties: false
+                      required: [issue_time, age_s]
+                      properties:
+                        issue_time: {type: string, format: date-time}
+                        age_s: {type: integer, minimum: 0}
         '503': {$ref: '#/components/responses/ProblemRetry'}
 
 components:
@@ -193,6 +217,13 @@ components:
       schema: {type: integer, minimum: 1}
 
   responses:
+    NotServed:
+      description: Not served by this API's serving mode (guidance endpoints in mode `conditions`, conditions in mode `guidance`); code not-found.
+      headers:
+        X-Request-ID: {$ref: '#/components/headers/RequestId'}
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
     Problem:
       description: Error (RFC 9457)
       headers:
@@ -464,9 +495,13 @@ components:
           type: object
           additionalProperties: false
           required: [status]
-          description: Present values only when status = ok.
+          description: Present values only when status = ok; reason only when unavailable.
           properties:
             status: {type: string, enum: [ok, unavailable]}
+            reason:
+              type: string
+              enum: [not_prepared, error]
+              description: not_prepared - the ERA5 cell of this point is not in the prepared climate cache.
             season: {type: string, examples: [Nov-Mar]}
             first_year: {type: integer}
             last_year: {type: integer}
@@ -498,13 +533,25 @@ components:
                 type: object
                 additionalProperties: false
                 required: [source, status]
-                description: issue_time and forecast_age_h for available forecast sources; reason when unavailable.
+                description: issue_time, forecast_age_h and run_quality for available forecast sources; reason when unavailable; rejected_run when a newer run failed the quality gate.
                 properties:
                   source: {type: string, enum: [smn_wrf, cams_global, era5]}
                   status: {type: string, enum: [ok, degraded, unavailable]}
                   reason: {type: string, enum: [not_prepared, stale, not_covered, error]}
                   issue_time: {type: string, format: date-time, description: Forecast run time (UTC).}
                   forecast_age_h: {type: number, minimum: 0, description: Request time minus issue time, 1 decimal.}
+                  run_quality:
+                    type: string
+                    enum: [passed, not_checked]
+                    description: passed - the served run had every hour and every required variable when it was prepared.
+                  rejected_run:
+                    type: object
+                    additionalProperties: false
+                    required: [issue_time, problems]
+                    description: A newer run that was downloaded but failed the quality gate; the previous run is served instead.
+                    properties:
+                      issue_time: {type: string, format: date-time}
+                      problems: {type: array, maxItems: 5, items: {type: string}}
             attribution:
               type: array
               items: {type: string}

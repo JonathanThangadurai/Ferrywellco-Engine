@@ -19,8 +19,11 @@ POINT = (-34.60, -58.39)  # Buenos Aires (grid point -34.60, -58.40)
 BA = ad_hoc_location(*POINT, "America/Argentina/Buenos_Aires")
 
 
-def fake_file(lead: int) -> bytes:
-    """A small file shaped like an SMN hourly file: time x y x x, 2-D lat/lon, one chunk per field."""
+def fake_file(lead: int, empty_t2: bool = False) -> bytes:
+    """A small file shaped like an SMN hourly file: time x y x x, 2-D lat/lon, one chunk per field.
+
+    empty_t2: T2 has no values at all in this hour (fill values only), for the quality gate.
+    """
     y, x = np.arange(20), np.arange(15)
     lat = -35.0 + 0.04 * y[:, None] + 0.0 * x[None, :]
     lon = -58.8 + 0.0 * y[:, None] + 0.04 * x[None, :]
@@ -42,6 +45,8 @@ def fake_file(lead: int) -> bytes:
     )
     ds["T2"][0, 10, 10] = 30 + lead  # the point nearest to Buenos Aires gets its own value
     ds["HR2"][0, 10, 10] = 104 if lead == 2 else 60  # SMN sometimes gives RH above 100 %
+    if empty_t2:
+        ds["T2"][:] = np.nan
     return bytes(ds.to_netcdf(engine="h5netcdf"))
 
 
@@ -50,10 +55,10 @@ def bucket(monkeypatch):
     """Serve fake files for RUN (and other runs added by tests); record the requests."""
     files = {}
 
-    def add_run(run, leads=range(LEADS + 1), skip=()):
+    def add_run(run, leads=range(LEADS + 1), skip=(), empty_t2=()):
         for lead in leads:
             if lead not in skip:
-                files[smn_wrf.file_path(run, lead)] = fake_file(lead)
+                files[smn_wrf.file_path(run, lead)] = fake_file(lead, lead in empty_t2)
         files[smn_wrf.file_path(run, smn_wrf.MAX_LEAD)] = fake_file(LEADS)  # the run counts as complete
 
     seen = []
@@ -134,15 +139,34 @@ def test_hour_sums_start_at_the_hour_before_the_file(storage, bucket):
     assert sw.tolist() == pytest.approx([100.0] * LEADS)
 
 
-def test_a_missing_hour_stays_missing(storage, bucket):
+def test_a_published_run_records_that_it_passed(storage, bucket):
+    prepare()
+    assert prepared.run_quality(smn_wrf.store_path(RUN))["status"] == "passed"
+    assert prepared.quality_report("smn_wrf") == {"run_quality": "passed"}
+
+
+@pytest.mark.parametrize(
+    "broken, problem",
+    [({"skip": (1,)}, "1 of 4 hourly files missing"), ({"empty_t2": (2,)}, "T2: no values in 1 hour(s)")],
+)
+def test_quality_gate_keeps_the_previous_run(storage, bucket, broken, problem):
+    """An incomplete run is not published: the previous run stays in use and the rejection is recorded."""
     add_run, _ = bucket
-    run = RUN + pd.Timedelta(hours=12)
-    add_run(run, skip=(1,))
-    prepare(run)
-    df = smn_wrf.read_point("point", BA, now=run).hourly
-    t = df[df["variable"] == "t2m_c"].set_index("valid_time_utc")
-    one = t.loc[run + pd.Timedelta(hours=1)]
-    assert pd.isna(one["value"]) and one["status"] == "missing"
+    prepare()
+    newer = RUN + pd.Timedelta(hours=12)
+    add_run(newer, **broken)
+    with pytest.raises(prepared.QualityFailed, match="not published"):
+        prepare(newer)
+    assert [p.stem for p in prepared.runs("smn_wrf")] == [f"{RUN:%Y%m%d%H}"]  # previous run kept
+    assert not list(prepared.store_dir("smn_wrf").glob("*.partial"))
+    assert not any((storage / "raw" / "smn_wrf").rglob("*.n*"))  # no raw or crop files left
+    report = prepared.quality_report("smn_wrf")
+    assert report["run_quality"] == "passed" and report["rejected_run"]["issue_time"] == newer
+    assert any(problem in p for p in report["rejected_run"]["problems"])
+    assert smn_wrf.read_point("point", BA, now=newer).hourly["issue_time_utc"].max() == RUN
+    add_run(newer)  # the files are complete on the next try
+    prepare(newer)
+    assert prepared.quality_report("smn_wrf") == {"run_quality": "passed"}
 
 
 def test_not_prepared_stale_and_outside_the_domain(storage, bucket):

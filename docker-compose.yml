@@ -4,8 +4,15 @@
 #   ${GOTIME_DATA:-/srv/gotime/data}         storage root (owned by uid 10001)
 #   ${GOTIME_BACKUP:-/srv/gotime/backup}     backup target (owned by uid 10001)
 #
-# Memory budget (4 GB): api 512 MB (2 workers, ~135 MB each) + scheduler 1.5 GB (ECMWF decode peaks at
-# ~570 MB) + monitor 256 MB + caddy 128 MB = ~2.4 GB, leaving ~1.6 GB for the OS and file cache.
+# Memory budget (4 GB): api 512 MB (1 worker, ~135 MB + store reads) + scheduler 1.5 GB (SMN WRF prepare
+# peaks at ~690 MB, ECMWF decode at ~570 MB) + monitor 256 MB + caddy 128 MB = ~2.4 GB, leaving ~1.6 GB
+# for the OS and file cache.
+#
+# One API worker for now (docs/operations.md, "Why one API worker"): rate limits and metrics live in
+# the worker's memory, and each worker holds its own copy of the snapshot. With one worker the limits are
+# exact and memory is spent once. The D2 load test found no gain from four workers.
+#
+# GOTIME_SERVING_MODE (guidance | conditions | both) goes in gotime.env so the api and the monitor agree.
 
 x-app: &app
   build: .
@@ -22,7 +29,7 @@ x-app: &app
 services:
   api:
     <<: *app
-    command: ["gotime-api", "serve", "--host", "0.0.0.0", "--port", "8000", "--workers", "2"]
+    command: ["gotime-api", "serve", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
     volumes:
       - ${GOTIME_DATA:-/srv/gotime/data}:/data:ro
       - ${GOTIME_ETC:-/etc/gotime}/keys:/run/gotime/keys:ro

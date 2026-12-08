@@ -6,10 +6,8 @@ import logging
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
-import numpy as np
 import pandas as pd
 import pytest
-import xarray as xr
 
 from gotime_api.app import create_app
 from gotime_api.auth import create_key
@@ -52,6 +50,7 @@ def stores(storage, monkeypatch):
 class Api:
     def __init__(self, tmp_path, monkeypatch, now=NOW, **settings_changes):
         monkeypatch.setenv("GOTIME_API_KEYS_FILE", str(tmp_path / "keys" / "api_keys.json"))
+        settings_changes = {"serving_mode": "conditions"} | settings_changes  # no snapshot in these tests
         self.settings = replace(load_settings(), keys_reload_s=0, **settings_changes)
         self.key_id, self.key = create_key(self.settings.keys_file, "test-partner", "sandbox")
         self.now = now
@@ -91,9 +90,19 @@ def test_buenos_aires(api):
     sources = {s["source"]: s for s in data["sources"]}
     assert data["status"] == "ok" and sources["smn_wrf"]["forecast_age_h"] == 6.5
     assert sources["cams_global"]["issue_time"] == "2026-12-05T00:00:00Z"
+    assert sources["smn_wrf"]["run_quality"] == sources["cams_global"]["run_quality"] == "passed"
+    assert "rejected_run" not in sources["smn_wrf"]
     assert len(data["attribution"]) == 3 and any("CC BY 2.5 AR" in a for a in data["attribution"])
     assert "openaq" not in r.text.lower()
     assert r.headers["cache-control"].startswith("private")
+    assert "etag" not in r.headers
+
+
+def test_no_etag_and_no_304(api):
+    """The answer depends on the clock and the stores, not on a snapshot: never an ETag, never 304."""
+    first = api.get(hours=1, **BA)
+    r = api.get(hours=1, headers={"Authorization": f"Bearer {api.key}", "If-None-Match": '"anything"'}, **BA)
+    assert first.status_code == r.status_code == 200 and "etag" not in r.headers
 
 
 def test_hours_parameter(api):
@@ -158,27 +167,76 @@ def test_degraded_then_stale(stores, tmp_path, monkeypatch):
     assert body["data"]["status"] == "unavailable"
 
 
-def test_new_climate_cell_is_fetched_once_then_cached(stores, tmp_path, monkeypatch):
-    index = pd.date_range("2006-01-01", "2025-12-31 23:00", freq="h")
-    ds = xr.Dataset(
-        {"t2m": ("valid_time", np.full(len(index), 300.15, dtype="float32"))},
-        coords={"valid_time": index, "latitude": -34.75, "longitude": -58.25},
-    )
-    calls = []
-    monkeypatch.setattr(climate, "fetch", lambda *a, **k: calls.append(1) or tmp_path / "era5.nc")
-    monkeypatch.setattr(climate, "open_download", lambda path: ds)
-    api = Api(tmp_path, monkeypatch)
-    for _ in range(2):
-        body = api.get(lat=-34.74, lon=-58.26, hours=1).json()
-        assert body["local_climate"]["t2m_c_daily_mean_p75"] == 27.0
-    assert len(calls) == 1 and prepared.store_dir("smn_wrf").exists()
+def test_uncached_climate_cell_is_not_prepared_without_a_request(api):
+    """A point outside the prepared climate cells: 200 at once, climate unavailable, no CDS request
+    (the `stores` fixture makes climate.fetch raise)."""
+    body = api.get(lat=-34.74, lon=-58.26, hours=1).json()  # another ERA5 cell than Buenos Aires
+    assert body["local_climate"] == {"status": "unavailable", "reason": "not_prepared"}
+    assert {"source": "era5", "status": "unavailable", "reason": "not_prepared"} in body["data"]["sources"]
+    assert body["hourly"][0]["t2m_c"] == 26.0  # the forecast is still there
+    assert body["data"]["status"] == "unavailable"  # worst source
+    assert climate.cache_dir().exists() and len(list(climate.cache_dir().iterdir())) == 1  # nothing added
 
 
-def test_climate_failure_is_unavailable(stores, tmp_path, monkeypatch):
-    monkeypatch.setattr(climate, "fetch", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("cds down")))
-    body = Api(tmp_path, monkeypatch).get(lat=-34.74, lon=-58.26, hours=1).json()
-    assert body["local_climate"] == {"status": "unavailable"}
+def test_broken_climate_cache_is_an_error(stores, tmp_path, monkeypatch):
+    path = climate.cache_file(climate.cache_dir(), *climate.cell_of(*BA_POINT))
+    path.write_text("{not json")
+    body = Api(tmp_path, monkeypatch).get(**BA, hours=1).json()
+    assert body["local_climate"] == {"status": "unavailable", "reason": "error"}
     assert {"source": "era5", "status": "unavailable", "reason": "error"} in body["data"]["sources"]
+
+
+def test_rejected_newer_run_is_shown(stores, tmp_path, monkeypatch):
+    """A newer SMN run failed the quality gate: the previous run is served and the rejection is listed."""
+    newer = SMN_RUN + timedelta(hours=12)
+    prepared.record_attempt("smn_wrf", newer, ["3 of 73 hourly files missing"])
+    api = Api(tmp_path, monkeypatch, now=datetime(2026, 12, 6, 5, tzinfo=UTC))
+    sources = {s["source"]: s for s in api.get(hours=1, **BA).json()["data"]["sources"]}
+    assert sources["smn_wrf"]["issue_time"] == "2026-12-05T12:00:00Z"
+    assert sources["smn_wrf"]["rejected_run"] == {
+        "issue_time": "2026-12-06T00:00:00Z",
+        "problems": ["3 of 73 hourly files missing"],
+    }
+    prepared.record_attempt("smn_wrf", SMN_RUN - timedelta(hours=12), ["old"])  # older than served: not shown
+    sources = {s["source"]: s for s in api.get(hours=1, **BA).json()["data"]["sources"]}
+    assert "rejected_run" not in sources["smn_wrf"]
+
+
+def test_ready_in_conditions_mode_checks_the_prepared_stores(stores, tmp_path, monkeypatch):
+    api = Api(tmp_path, monkeypatch, serving_mode="conditions")
+    r = api.client.get("/v1/ready")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["serving_mode"] == "conditions" and "snapshot_id" not in body  # no snapshot needed
+    assert body["prepared"]["smn_wrf"] == {"issue_time": "2026-12-05T12:00:00Z", "age_s": 23400}
+    api.now = datetime(2026, 12, 6, 13, tzinfo=UTC)  # SMN 25 h old: stale
+    r = api.client.get("/v1/ready")
+    assert r.status_code == 503 and r.json()["code"] == "data-unavailable"
+    assert "smn_wrf" in r.json()["detail"] and r.headers["retry-after"]
+
+
+def test_ready_in_conditions_mode_without_stores(storage, tmp_path, monkeypatch):
+    r = Api(tmp_path, monkeypatch, serving_mode="conditions").client.get("/v1/ready")
+    assert r.status_code == 503 and "not prepared" in r.json()["detail"]
+
+
+def test_serving_mode_decides_the_routes(stores, tmp_path, monkeypatch):
+    conditions = Api(tmp_path / "c", monkeypatch, serving_mode="conditions")
+    auth = {"Authorization": f"Bearer {conditions.key}"}
+    assert conditions.get(hours=1, **BA).status_code == 200
+    assert conditions.client.get("/v1/coverage", headers=auth).status_code == 404
+    assert conditions.client.post("/v1/guidance", headers=auth, json={}).status_code == 404
+    guidance = Api(tmp_path / "g", monkeypatch, serving_mode="guidance")
+    r = guidance.get(hours=1, **BA)
+    assert r.status_code == 404 and r.json()["code"] == "not-found"
+
+
+def test_serving_mode_from_the_environment(monkeypatch):
+    monkeypatch.setenv("GOTIME_SERVING_MODE", "conditions")
+    assert load_settings().serving_mode == "conditions"
+    monkeypatch.setenv("GOTIME_SERVING_MODE", "everything")
+    with pytest.raises(ValueError, match="serving_mode"):
+        load_settings()
 
 
 def test_no_coordinates_in_logs(api):

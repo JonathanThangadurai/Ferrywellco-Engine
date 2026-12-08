@@ -3,6 +3,7 @@
 The forecast values are synthetic (smooth daily curves); they only need to vary by hour.
 """
 
+import json
 import math
 from pathlib import Path
 
@@ -174,7 +175,12 @@ def synthetic_smn_store(run: pd.Timestamp, centres=(CITIES_AR["buenos_aires"],))
     gz = {"compression": "gzip", "compression_opts": 4}
     with h5py.File(path, "w") as f:
         f.attrs.update(
-            {"missing_leads": np.asarray([], dtype="int32"), "run": run.isoformat(), "synthetic": 1}
+            {
+                "missing_leads": np.asarray([], dtype="int32"),
+                "run": run.isoformat(),
+                "synthetic": 1,
+                "quality": json.dumps({"status": "passed", "hours": len(leads), "synthetic": True}),
+            }
         )
         f["lead"] = leads.astype("int32")
         f.create_dataset("lat", data=lat, **gz)
@@ -229,6 +235,7 @@ def synthetic_cams_store(run: pd.Timestamp) -> None:
     lev = cams_forecast({"no2": 2e-8, "go3": 5e-8}, run, True, CAMS_LATS, CAMS_LONS)
     sfc.to_netcdf(folder / "surface.nc", encoding=zlib(sfc))
     lev.to_netcdf(folder / "level137.nc", encoding=zlib(lev))
+    (folder / "quality.json").write_text(json.dumps({"status": "passed", "hours": 121, "synthetic": True}))
     lsm = np.ones((len(CAMS_LATS), len(CAMS_LONS)), dtype="float32")
     lsm[CAMS_LATS.index(CAMS_SEA_CELL[0]), CAMS_LONS.index(CAMS_SEA_CELL[1])] = 0.3
     mask = xr.Dataset(

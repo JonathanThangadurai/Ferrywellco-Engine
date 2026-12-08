@@ -1,7 +1,7 @@
 {
   "info": {
     "_postman_id": "5f8e2b8e-6a1d-4f7e-9c1b-2d7f3c4a9b10",
-    "name": "GOTime API 0.2.0 (sandbox)",
+    "name": "GOTime API 0.3.0 (sandbox)",
     "description": "GOTime API sandbox requests (docs/partner-guide.md). Responses in the sandbox are synthetic examples, not guidance. The folder 'Conditions (Argentina)' calls GET /v1/conditions; a tester who only has that endpoint runs only that folder. The folder 'Test environment only' needs the CI test setup (fixed clocks, a revoked key).",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
@@ -337,7 +337,7 @@
     },
     {
       "name": "Conditions (Argentina)",
-      "description": "GET /v1/conditions: hourly weather and air quality, daily air means and local climate for one point in mainland Argentina. The first request in a new climate cell can take 30-40 s.",
+      "description": "GET /v1/conditions: hourly weather and air quality, daily air means and local climate for one point in mainland Argentina. The local climate is prepared for a list of Argentine cities; elsewhere local_climate is unavailable (not_prepared).",
       "item": [
         {
           "name": "Buenos Aires",
@@ -362,7 +362,9 @@
                   "pm.test(\"SMN grid point within 5 km\", () => { const g = b.location.grid_points.find(g => g.source === \"smn_wrf\"); if (g) pm.expect(g.distance_km).to.be.below(5); });",
                   "pm.test(\"daily air, WHO periods\", () => pm.expect(b.daily_air[0]).to.have.all.keys(\"date\", \"pm25_ugm3_max_mean24h\", \"pm10_ugm3_max_mean24h\", \"no2_ugm3_max_mean24h\", \"o3_ugm3_max_mean8h\"));",
                   "pm.test(\"local climate\", () => { pm.expect(b.local_climate.status).to.eql(\"ok\"); pm.expect(b.local_climate.season).to.eql(\"Nov-Mar\"); });",
-                  "pm.test(\"attribution includes SMN\", () => pm.expect(b.data.attribution.join(\" \")).to.include(\"CC BY 2.5 AR\"));"
+                  "pm.test(\"attribution includes SMN\", () => pm.expect(b.data.attribution.join(\" \")).to.include(\"CC BY 2.5 AR\"));",
+                  "pm.test(\"no ETag\", () => pm.expect(pm.response.headers.has(\"ETag\")).to.be.false);",
+                  "pm.test(\"run quality passed\", () => b.data.sources.filter(s => s.source !== \"era5\" && s.status !== \"unavailable\").forEach(s => pm.expect(s.run_quality).to.eql(\"passed\")));"
                 ]
               }
             }

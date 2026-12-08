@@ -5,7 +5,20 @@ from pathlib import Path
 
 import pytest
 
+from gotime_data import keys
+
 FIXTURES = Path(__file__).parent / "fixtures"
+
+
+@pytest.fixture(autouse=True)
+def offline_keys(tmp_path_factory, monkeypatch):
+    """Every test runs without real keys: ~/.config/gotime/keys.env is never read and key, heartbeat and
+    serving-mode variables are unset. A test that reaches a real ADS/CDS request by mistake then fails at
+    once ("COPERNICUS_KEY is not set") instead of sending it."""
+    monkeypatch.setattr(keys, "KEYS_FILE", tmp_path_factory.getbasetemp() / "no-keys.env")
+    names = [*keys.KEY_NAMES, "HC_PING_INGEST", "HC_PING_PRECOMPUTE", "HC_PING_MONITOR", "HC_PING_PREPARE"]
+    for name in [*names, "GOTIME_SERVING_MODE", "GOTIME_MONITOR_KEY"]:
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture

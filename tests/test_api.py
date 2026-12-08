@@ -53,7 +53,9 @@ class Api:
     def __init__(self, root, tmp_path, monkeypatch, now, **settings_changes):
         monkeypatch.setenv("GOTIME_STORAGE_ROOT", root)
         monkeypatch.setenv("GOTIME_API_KEYS_FILE", str(tmp_path / "keys" / "api_keys.json"))
-        self.settings = replace(load_settings(), keys_reload_s=0, **settings_changes)
+        self.settings = replace(
+            load_settings(), keys_reload_s=0, **({"serving_mode": "guidance"} | settings_changes)
+        )
         self.key_id, self.key = create_key(self.settings.keys_file, "test-partner", "sandbox")
         self.now = now
         self.app = create_app(self.settings, clock=lambda: self.now, reload_in_background=False)
