@@ -290,6 +290,10 @@ Guarantees, each covered by a test (`tests/test_conditions.py`, "one generation 
   not be served); a request that has already opened it finishes with the data it read.
 - The climate cache files are replaced whole (write, then rename), so a reader sees the old or the new
   file, never half of one.
+- **Store reads take turns inside the API.** FastAPI runs `/v1/conditions` in a thread pool, and the
+  NetCDF/HDF5 C libraries are not thread-safe (two threads opening store files at once crashed the process
+  in the CI load test). One lock (`point.STORE_READ_LOCK`) lets one request at a time read the stores
+  (~0.1 s); the rest of the request runs in parallel.
 
 ## Load test (`scripts/load_test.py`)
 

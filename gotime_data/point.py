@@ -23,6 +23,7 @@ import logging
 import math
 import os
 import tempfile
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,6 +44,10 @@ OPENAQ_RADIUS_KM = 25
 # Mainland Argentina, roughly. All of it is on UTC-3 without daylight saving time.
 ARGENTINA_BOX = (-55.1, -21.7, -73.6, -53.6)  # lat_min, lat_max, lon_min, lon_max
 ARGENTINA_TZ = "America/Argentina/Buenos_Aires"
+# The API runs lookup_prepared in a thread pool (FastAPI sync endpoint). The NetCDF/HDF5 C libraries are
+# not thread-safe: two threads opening store files at once crashed the process (segfault, CI load test,
+# 8 Dec 2026). So the prepared-store reads take turns within a process (~0.1 s per request).
+STORE_READ_LOCK = threading.Lock()
 WEATHER = ["t2m_c", "rh2m_pct", "wind10m_ms", "ssrd_wm2", "precip_mm"]
 AIR = ["pm25_ugm3", "pm10_ugm3", "no2_ugm3", "o3_ugm3"]
 
@@ -224,7 +229,8 @@ def lookup_prepared(lat: float, lon: float, hours: int = 72, now=None) -> PointR
         try:
             # One generation per source: the run is resolved once here; data and quality both use it.
             served[name] = prepared.newest(name, module.MAX_AGE, now)
-            batch = module.read_point(POINT_ID, loc, now, store=served[name])
+            with STORE_READ_LOCK:
+                batch = module.read_point(POINT_ID, loc, now, store=served[name])
         except (prepared.NotPrepared, prepared.Stale, prepared.OutsideDomain) as exc:
             status[name] = str(exc)
             continue

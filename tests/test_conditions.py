@@ -533,3 +533,28 @@ def test_key_store_sees_a_revocation_with_the_same_mtime(tmp_path):
     os.utime(path, ns=(before, before))  # same mtime as before the revoke
     with pytest.raises(Exception, match="401|unauthorized"):
         store.verify(f"Bearer {key}")
+
+
+def test_concurrent_requests_read_the_stores_one_at_a_time(stores, monkeypatch):
+    """Store reads never overlap within a process (the NetCDF/HDF5 libraries are not thread-safe)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from gotime_data import point
+
+    active, overlaps = [0], []
+    real = cams_global.read_point
+
+    def counting(*a, **k):
+        active[0] += 1
+        overlaps.append(active[0])
+        try:
+            time.sleep(0.01)
+            return real(*a, **k)
+        finally:
+            active[0] -= 1
+
+    monkeypatch.setattr(cams_global, "read_point", counting)
+    with ThreadPoolExecutor(10) as pool:
+        results = list(pool.map(lambda _: point.lookup_prepared(*BA_POINT, 3, NOW), range(20)))
+    assert max(overlaps) == 1 and len(results) == 20
+    assert all(r.sources["cams_global"] == "ok" for r in results)
