@@ -14,6 +14,10 @@ last hour any source has are left out of `hourly` (never filled); inside the ran
 value for an hour gives null. Each daily value says how many hours of that local date it rests on
 (n_hours) and whether the date is complete.
 
+Heat stress: wbgt_c per hour is the wet bulb globe temperature computed from the hour's forecast weather
+(gotime_data/wbgt.py, Liljegren et al. 2008; methods.wbgt_c says how). It is an estimate of the
+environmental heat load at the place, not a measure of a person. Null when an input is missing.
+
 Coverage per data product (COVERAGE): weather and air quality for the whole prepared mainland Argentina
 domain; local climate only for the cached ERA5 cells (the showcase cities).
 """
@@ -24,7 +28,7 @@ from datetime import datetime
 import pandas as pd
 
 from gotime_data import climate, grid, prepared, showcase
-from gotime_data.point import AIR, WEATHER, in_argentina, lookup_prepared
+from gotime_data.point import AIR, HEAT, WEATHER, in_argentina, lookup_prepared
 from gotime_data.sources import cams_global, smn_wrf
 
 from .problems import Problem
@@ -167,7 +171,7 @@ def build(lat: float, lon: float, hours: int, settings: Settings, now: datetime,
     table = result.table()
     table = table.reindex(index) if not table.empty else pd.DataFrame(index=index)
     hourly = [
-        {"time": t.isoformat(), **{c: _value(row.get(c)) for c in WEATHER + AIR}}
+        {"time": t.isoformat(), **{c: _value(row.get(c)) for c in WEATHER + HEAT + AIR}}
         for t, row in zip(
             index, table.to_dict("records") if not table.empty else [{}] * len(index), strict=True
         )
@@ -205,6 +209,7 @@ def build(lat: float, lon: float, hours: int, settings: Settings, now: datetime,
         "local_climate": local_climate(result.climate, result.sources.get("era5")),
         "pollen": {"status": "not_assessed"},
         "coverage": COVERAGE,
+        "methods": {"wbgt_c": result.wbgt_method},
         "data": {
             "status": worst,
             "sources": sources,

@@ -30,7 +30,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from . import climate, prepared
+from . import climate, prepared, wbgt
 from .config import only_location
 from .read import max_8h_mean, mean_24h
 from .schema import ALTERNATIVE_SITE_SUFFIX, SITE_COLUMNS, empty_hourly, normalise, validate
@@ -48,7 +48,8 @@ ARGENTINA_TZ = "America/Argentina/Buenos_Aires"
 # not thread-safe: two threads opening store files at once crashed the process (segfault, CI load test,
 # 8 Dec 2026). So the prepared-store reads take turns within a process (~0.1 s per request).
 STORE_READ_LOCK = threading.Lock()
-WEATHER = ["t2m_c", "rh2m_pct", "wind10m_ms", "ssrd_wm2", "precip_mm"]
+WEATHER = ["t2m_c", "rh2m_pct", "wind10m_ms", "wind10m_dir_deg", "ssrd_wm2", "precip_mm"]
+HEAT = ["wbgt_c"]  # computed on read from WEATHER (+ surface pressure): gotime_data/wbgt.py
 AIR = ["pm25_ugm3", "pm10_ugm3", "no2_ugm3", "o3_ugm3"]
 
 
@@ -68,9 +69,21 @@ class PointResult:
     quality: dict[str, dict] = field(default_factory=dict)  # per prepared source: prepared.quality_report
     # per prepared source: first and last valid hour (UTC) with a value in the run that was read
     available: dict[str, tuple[pd.Timestamp, pd.Timestamp]] = field(default_factory=dict)
+    wbgt_method: str = wbgt.METHOD  # set by table(): says when the standard pressure was used
 
     def table(self) -> pd.DataFrame:
-        """One row per local hour, one column per variable; weather from SMN WRF where it has a value."""
+        """One row per local hour, one column per variable; weather from SMN WRF where it has a value.
+        wbgt_c is computed here from the hour's weather (and surface pressure, not shown)."""
+        wide = self.wide()
+        if wide.empty:
+            return pd.DataFrame()
+        wide["wbgt_c"], self.wbgt_method = wbgt.hourly_wbgt(wide, self.lat, self.lon)
+        wide.index = wide.index.tz_convert(self.tz)
+        wide.index.name = f"local time ({self.tz})"
+        return wide.reindex(columns=[c for c in WEATHER + HEAT + AIR if c in wide.columns]).round(1)
+
+    def wide(self) -> pd.DataFrame:
+        """Hour (UTC) x variable, best source first, every variable read (also psfc_hpa)."""
         df = default_cells(self.hourly)
         if df.empty:
             return pd.DataFrame()
@@ -78,9 +91,7 @@ class PointResult:
         df = df.assign(rank=df["source"].map(rank).fillna(9)).sort_values("rank")
         df = df[df["value"].notna()].drop_duplicates(["valid_time_utc", "variable"], keep="first")
         wide = df.pivot(index="valid_time_utc", columns="variable", values="value")
-        wide.index = wide.index.tz_convert(self.tz)
-        wide.index.name = f"local time ({self.tz})"
-        return wide.reindex(columns=[c for c in WEATHER + AIR if c in wide.columns]).round(1)
+        return wide.reindex(columns=sorted(set(wide.columns) | set(WEATHER) | {"psfc_hpa"}))
 
 
 def default_tz(lat: float, lon: float) -> str:

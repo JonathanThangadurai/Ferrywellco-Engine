@@ -1,0 +1,143 @@
+{
+ "type": "Feature",
+ "properties": {
+  "name": "Sample road loop north of Buenos Aires (synthetic demo route)",
+  "description": "Approximate waypoints along public avenues, written by hand for demos and tests: Recoleta, out along Av. del Libertador to Tigre, back along Av. Centenario, Av. Santa Fe, Av. Maipu, Av. Cabildo and Av. Santa Fe. Not a recorded track and not anyone's training data; positions are good to a few hundred metres, well below the 4 km weather grid.",
+  "legs": [
+   "Av. Figueroa Alcorta, Recoleta -> Palermo",
+   "Av. del Libertador, Palermo -> Tigre",
+   "Paseo Victorica / Av. Cazon, Tigre",
+   "Av. Centenario / Av. Santa Fe / Av. Maipu -> Av. General Paz",
+   "Av. Cabildo / Av. Santa Fe -> Av. Pueyrredon, Recoleta"
+  ]
+ },
+ "geometry": {
+  "type": "LineString",
+  "coordinates": [
+   [
+    -58.3925,
+    -34.583
+   ],
+   [
+    -58.402,
+    -34.579
+   ],
+   [
+    -58.414,
+    -34.5735
+   ],
+   [
+    -58.429,
+    -34.568
+   ],
+   [
+    -58.44,
+    -34.556
+   ],
+   [
+    -58.451,
+    -34.548
+   ],
+   [
+    -58.464,
+    -34.537
+   ],
+   [
+    -58.476,
+    -34.526
+   ],
+   [
+    -58.487,
+    -34.513
+   ],
+   [
+    -58.5,
+    -34.493
+   ],
+   [
+    -58.511,
+    -34.473
+   ],
+   [
+    -58.526,
+    -34.461
+   ],
+   [
+    -58.545,
+    -34.452
+   ],
+   [
+    -58.557,
+    -34.442
+   ],
+   [
+    -58.577,
+    -34.427
+   ],
+   [
+    -58.58,
+    -34.419
+   ],
+   [
+    -58.583,
+    -34.424
+   ],
+   [
+    -58.576,
+    -34.429
+   ],
+   [
+    -58.56,
+    -34.447
+   ],
+   [
+    -58.529,
+    -34.465
+   ],
+   [
+    -58.518,
+    -34.479
+   ],
+   [
+    -58.508,
+    -34.493
+   ],
+   [
+    -58.495,
+    -34.51
+   ],
+   [
+    -58.474,
+    -34.539
+   ],
+   [
+    -58.468,
+    -34.545
+   ],
+   [
+    -58.456,
+    -34.562
+   ],
+   [
+    -58.438,
+    -34.572
+   ],
+   [
+    -58.421,
+    -34.581
+   ],
+   [
+    -58.402,
+    -34.5945
+   ],
+   [
+    -58.397,
+    -34.588
+   ],
+   [
+    -58.3925,
+    -34.583
+   ]
+  ]
+ }
+}

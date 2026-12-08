@@ -204,6 +204,8 @@ def synthetic_smn_store(run: pd.Timestamp, centres=None, empty=None) -> None:
             "magViento10": ones * 4,
             "PP": ones * 0.2,
             "ACSWDNB": ones * 3600 * 100 * leads[:, None, None],
+            "dirViento10": ones * 90,  # wind from the east
+            "PSFC": ones * 1005,
         }
         if empty:
             from gotime_data import showcase

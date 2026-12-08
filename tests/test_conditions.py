@@ -352,9 +352,9 @@ def test_responses_were_contract_checked():
 def test_spec_lists_the_hourly_fields():
     props = CONTRACT.spec["components"]["schemas"]["ConditionsResponse"]["properties"]
     hourly = set(props["hourly"]["items"]["required"]) - {"time"}
-    from gotime_data.point import AIR, WEATHER
+    from gotime_data.point import AIR, HEAT, WEATHER
 
-    assert hourly == set(WEATHER + AIR)
+    assert hourly == set(WEATHER + HEAT + AIR)
 
 
 def test_store_not_ready_then_ready(stores, tmp_path, monkeypatch):
@@ -558,3 +558,46 @@ def test_concurrent_requests_read_the_stores_one_at_a_time(stores, monkeypatch):
         results = list(pool.map(lambda _: point.lookup_prepared(*BA_POINT, 3, NOW), range(20)))
     assert max(overlaps) == 1 and len(results) == 20
     assert all(r.sources["cams_global"] == "ok" for r in results)
+
+
+def test_wind_direction_and_wbgt_per_hour(api):
+    body = api.get(**BA).json()
+    hourly = body["hourly"]
+    first = hourly[0]
+    assert first["wind10m_dir_deg"] == 90.0  # from the store, wind from the east
+    assert first["wbgt_c"] is not None and 15 < first["wbgt_c"] < first["t2m_c"] + 5
+    from gotime_data import wbgt
+
+    expected, _ = wbgt.hourly_wbgt(
+        pd.DataFrame(
+            {
+                "t2m_c": [26.0],
+                "rh2m_pct": [60.0],
+                "wind10m_ms": [4.0],
+                "ssrd_wm2": [100.0],
+                "psfc_hpa": [1005.0],
+            },
+            index=pd.DatetimeIndex([pd.Timestamp(first["time"]).tz_convert("UTC")]),
+        ),
+        -34.6,
+        -58.38,
+    )
+    assert first["wbgt_c"] == expected.iloc[0]
+    # The last SMN hour has no radiation for the hour after it; after SMN ends there is no weather: null.
+    smn_last = next(k for k, h in enumerate(hourly) if h["t2m_c"] is None) - 1
+    assert hourly[smn_last]["t2m_c"] is not None and hourly[smn_last]["wbgt_c"] is None
+    assert all(h["wbgt_c"] is None and h["wind10m_dir_deg"] is None for h in hourly[smn_last + 1 :])
+    assert body["methods"]["wbgt_c"].startswith("Liljegren et al. (2008)")
+    assert "1013.25" not in body["methods"]["wbgt_c"]
+
+
+def test_store_without_pressure_uses_the_standard_pressure_and_says_so(stores, tmp_path, monkeypatch):
+    import h5py
+
+    for path in prepared.runs("smn_wrf"):
+        with h5py.File(path, "r+") as f:
+            for var in smn_wrf.ADDED_LATER:
+                del f[var]
+    body = Api(tmp_path, monkeypatch).get(**BA).json()
+    assert body["hourly"][0]["wbgt_c"] is not None and body["hourly"][0]["wind10m_dir_deg"] is None
+    assert body["methods"]["wbgt_c"].endswith("pressure 1013.25 hPa (surface pressure missing)")

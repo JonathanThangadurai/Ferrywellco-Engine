@@ -197,7 +197,7 @@ never echo input values.
 
 Open questions: health engine (`engine-interface.md`) and partner integration (`partner-guide.md`).
 
-## 11. Conditions endpoint (Argentina test, API 0.2.0; changed in 0.3.0 and 0.4.0)
+## 11. Conditions endpoint (Argentina test, API 0.2.0; changed in 0.3.0, 0.4.0 and 0.5.0)
 
 `GET /v1/conditions?lat=&lon=&hours=` lets an external tester see the data behind guidance for one point in
 mainland Argentina (`openapi.yaml`, `partner-guide.md`). It is a tester endpoint for the showcase, not
@@ -232,6 +232,17 @@ snapshot, so it works without precompute.
   `not_covered`; CAMS takes the nearest land cell, also on the coast). Local climate (`era5`):
   `showcase_cities`, only the cached ERA5 cells of the showcase cities; any other point gets
   `not_prepared` (the forecast is still returned). Outside the Argentina box: `422 not-covered`.
+- **Wind direction and WBGT (0.5.0):** hourly `wind10m_dir_deg` (SMN `dirViento10`, the direction the wind
+  blows from) and `wbgt_c`, the wet bulb globe temperature computed on read from the hour's temperature,
+  humidity, wind, radiation and surface pressure (`docs/wbgt.md`; Liljegren et al. 2008, own
+  implementation, checked against ECMWF thermofeel). It is an estimate of the environmental heat load at
+  the place, not a personal measure; thresholds belong to the health engine. Null when an input is null;
+  `methods.wbgt_c` states the method and says when the standard pressure stood in. Stores prepared before
+  0.5.0 lack wind direction and pressure: direction null, WBGT with 1013.25 hPa (said in the method).
+- **Route lookup (library + CLI, no endpoint yet):** `gotime_data/route.py`, `gotime-data route`: a route
+  (lat/lon points), a start time and an average speed; a sample every 2 km with the passing time, the
+  conditions of that hour, the bearing of travel and the 10 m headwind component (+ = headwind). Each
+  sample is looked up once through `lookup_prepared` and serves every start time.
 - **One generation per source:** a request resolves each source's newest run once and reads data, status,
   run quality and available hours from that run only; retention does not delete a run a request may still
   be reading (`operations.md`, "Run consistency").

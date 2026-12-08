@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = "==3.12.*"
 resolution-markers = [
     "sys_platform == 'win32'",
@@ -323,6 +323,7 @@ dev = [
     { name = "pytest" },
     { name = "rfc3339-validator" },
     { name = "ruff" },
+    { name = "thermofeel" },
 ]
 
 [package.metadata]
@@ -354,6 +355,7 @@ dev = [
     { name = "pytest", specifier = ">=8.0" },
     { name = "rfc3339-validator", specifier = ">=0.1.4" },
     { name = "ruff", specifier = ">=0.6" },
+    { name = "thermofeel", specifier = "==2.3.0" },
 ]
 
 [[package]]
@@ -898,6 +900,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/48/bb/3d8757f21e9a53d9035c9eb039a777047139a16bfdbedfc7a58241c3d914/starlette-1.10.0.tar.gz", hash = "sha256:b8399098d4c1e3522734f7235dc79b1fc967f96cf139c81e0fa30479e0685f9b", size = 2734356, upload-time = "2026-10-24T15:04:12.342Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/88/2e/947cfe02def9371c07cd5bf5b6b61c829e9aecb9904db02a66cfafbc1eec/starlette-1.10.0-py3-none-any.whl", hash = "sha256:478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4", size = 80571, upload-time = "2026-10-24T15:04:10.371Z" },
+]
+
+[[package]]
+name = "thermofeel"
+version = "2.3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/fa/a5/aeec22f9a35735f62061d133206960b67e72a0ea3ac3ff1ce8bfb5b3e338/thermofeel-2.3.0.tar.gz", hash = "sha256:3546db63e93737e91692973d642c016c1ae832626258e2d8d31aca82fc0fb254", size = 50725, upload-time = "2026-07-16T10:50:30.858Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c1/e2/eac387d67ccf3df506e858af16d5a20201cbcf21dae53e923be2e70efbee/thermofeel-2.3.0-py3-none-any.whl", hash = "sha256:32b9b1db96edaebbff84c82d78f8850400c84e7b5c0e5c2304a39942a67972ad", size = 35296, upload-time = "2026-07-16T10:50:29.864Z" },
 ]
 
 [[package]]

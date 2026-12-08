@@ -11,6 +11,9 @@ prepare climate  ERA5 climate cache for cities (--cities "Buenos Aires,Cordoba";
                  cities in config/showcase_cities.yaml); only cells not cached or not up to date are
                  fetched; --deadline ISO-time: no new cell after it (gotime-ops climate sets it)
 point LAT LON    weather, air quality and local climate for one GPS position now (SMN: prepared store)
+route            conditions along a route as the rider passes (gotime_data/route.py): --file route.json
+                 (GeoJSON LineString) or --points "lat,lon lat,lon ...", --start ISO time, --speed km/h;
+                 a sample every 2 km with passing time, WBGT, rain and the 10 m headwind (+ = headwind)
 """
 
 import argparse
@@ -61,6 +64,11 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--cities", help="climate: comma-separated city names (default: all configured)")
     pr.add_argument("--ring", type=int, default=0, help="climate: also N rings of cells around each city")
     pr.add_argument("--deadline", help="climate: UTC time (ISO); no new cell is started after it")
+    pr.add_argument(
+        "--replace",
+        action="store_true",
+        help="smn_wrf: prepare the run again even if it is published (after the stored variables changed)",
+    )
     pt = sub.add_parser("point")
     pt.add_argument("lat", type=float)
     pt.add_argument("lon", type=float)
@@ -69,6 +77,13 @@ def main(argv: list[str] | None = None) -> int:
     pt.add_argument("--csv", help="also write the hourly table to this CSV file")
     pt.add_argument("--no-openaq", action="store_true", help="skip measured air (OpenAQ, internal)")
     pt.add_argument("--no-climate", action="store_true", help="skip the ERA5 local climate")
+    rt = sub.add_parser("route")
+    rt.add_argument("--file", help="GeoJSON LineString (or Feature), or {'points': [[lat, lon], ...]}")
+    rt.add_argument("--points", help='"lat,lon lat,lon ..." instead of --file')
+    rt.add_argument("--start", help="start time, ISO with offset (default: the next whole hour)")
+    rt.add_argument("--speed", type=float, required=True, help="average speed, km/h")
+    rt.add_argument("--step-km", type=float, default=2.0)
+    rt.add_argument("--json", help="also write the samples and the summary to this JSON file")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
@@ -102,9 +117,14 @@ def main(argv: list[str] | None = None) -> int:
         from .sources import cams_global, smn_wrf
 
         run = pd.to_datetime(args.run, format="%Y%m%d%H", utc=True) if args.run else None
-        print({"smn_wrf": smn_wrf, "cams_global": cams_global}[args.source].prepare(run))
+        if args.source == "smn_wrf":
+            print(smn_wrf.prepare(run, replace=args.replace))
+        else:
+            print(cams_global.prepare(run))
     elif args.command == "point":
         print_point(args)
+    elif args.command == "route":
+        print_route(args)
     return 0
 
 
@@ -136,6 +156,35 @@ def print_point(args) -> None:
     if args.csv:
         table.to_csv(args.csv)
         print(f"\nHourly table written to {args.csv}")
+
+
+def print_route(args) -> None:
+    """Resample the route, look up each sample once and print the ride for one start time."""
+    import json
+
+    from . import route
+
+    if args.file:
+        points = route.read_route(args.file)
+    elif args.points:
+        points = [tuple(float(x) for x in p.split(",")) for p in args.points.split()]
+    else:
+        raise SystemExit("give --file or --points")
+    start = pd.Timestamp(args.start) if args.start else pd.Timestamp.now(tz="UTC").ceil("h")
+    samples = route.resample(points, args.step_km)
+    ride = route.evaluate(samples, route.lookup(samples), start, args.speed)
+    summary = route.summary(ride)
+    print(f"\nRoute: {summary['distance_km']} km, start {start.isoformat()}, {args.speed} km/h")
+    print(json.dumps(summary, indent=1))
+    passing = ride["passing_time"].dt.strftime("%Y-%m-%d %H:%M")
+    show = ride.drop(columns=["hour_utc"]).assign(passing_time=passing)
+    with pd.option_context("display.max_rows", 500, "display.width", 250):
+        print(show.round(1).assign(lat=show["lat"].round(4), lon=show["lon"].round(4)).to_string(index=False))
+    if args.json:
+        out = {"summary": summary, "samples": json.loads(show.round(2).to_json(orient="records"))}
+        with open(args.json, "w") as f:
+            json.dump(out, f, indent=1)
+        print(f"\nwritten to {args.json}")
 
 
 if __name__ == "__main__":

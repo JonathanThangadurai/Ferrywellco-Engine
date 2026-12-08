@@ -262,6 +262,13 @@ CAMS global is coarse: one cell covers most of greater Buenos Aires, so air valu
 - **Variables used** (dims `time, y, x`, one time per file, `time` = hours since the run, UTC):
   `T2` degree_Celsius ("Calibrated 2-m Temperature", RAFK method), `HR2` percent, `magViento10` m/s ("Calibrated
   Wind Speed", RAFK), `PP` millimeter, `ACSWDNB` J m-2 accumulated since the run start (0 at lead 0).
+  Since 9 Dec 2026 also `dirViento10` degree (`standard_name` wind_from_direction: the direction the wind
+  blows FROM; not calibrated, unlike the speed) and `PSFC` hPa ("Surface Pressure"; 482-1020 hPa over the
+  domain on 8 Dec 2026 12z), for WBGT and the route headwind. 8 Dec 12z run: both present in all 73 files
+  (prepare checks every file), no missing value anywhere in the domain at lead 6, and none at the showcase
+  cities in any hour (quality gate). Whether `dirViento10` is relative to true north or to the Lambert grid is not
+  stated in the file; we take it as true north (`standard_name`); on a Lambert grid centred on 65 W the
+  difference would be about 4 deg at Buenos Aires and less than 10 deg anywhere in Argentina.
 - **PP is per hour**: its `long_name` says "Accumulated Total Precipitation", but the values are the sum over
   the hour ending at the file time (PP drops from lead 11 to lead 12 in 11 % of the grid cells; an accumulated
   field never drops).
@@ -272,12 +279,14 @@ CAMS global is coarse: one cell covers most of greater Buenos Aires, so air valu
   ACSWDNB 3.2, PP up to 5.0 MB uncompressed). The first design read a 3 x 3 window per hourly file by HTTP
   range requests: one 72 h lookup read **1842 MB** in about 1800 requests (dropped).
 - **Prepared store** (`gotime-data prepare smn_wrf [--run YYYYMMDDHH]`): downloads the newest complete 00z or
-  12z run once, one file at a time, crops our five variables to mainland Argentina (lat -55.1..-21.7,
+  12z run once, one file at a time, crops our seven variables to mainland Argentina (lat -55.1..-21.7,
   lon -73.6..-53.6, as an index box from the 2-D lat/lon: 955 x 529 points, read once per run) and deletes each
   raw file right after. It writes `<root>/prepared/smn_wrf/YYYYMMDDHH.nc` (HDF5/NetCDF4) with tiles of
   64 x 64 points x all 73 hours, gzip 4. The newest run plus one spare are kept. Raw values are stored.
 - **Measured, 12z run of 5 Dec 2026, on a laptop**: prepare **219 s**, **2677 MB downloaded**, store
   **474 MB** on disk (about 950 MB for two runs), peak memory 689 MB. Lookup from the store: **0.1 s**.
+  With the seven variables (12z run of 8 Dec 2026): prepare **232 s**, **2698 MB downloaded**, store
+  **715 MB** (wind direction compresses poorly; about 1.4 GB for two runs).
 - **Point read**: nearest grid point to the GPS position (max 5 km, else "outside the domain"). No prepared
   run -> "not prepared"; newest run older than 24 h (from the run time) -> "stale". In all three cases ECMWF
   takes over. There is no per-lookup download.

@@ -1,7 +1,7 @@
 {
   "info": {
     "_postman_id": "5f8e2b8e-6a1d-4f7e-9c1b-2d7f3c4a9b10",
-    "name": "GOTime API 0.4.0 (sandbox)",
+    "name": "GOTime API 0.5.0 (sandbox)",
     "description": "GOTime API sandbox requests (docs/partner-guide.md). Responses in the sandbox are synthetic examples, not guidance. The folder 'Conditions (Argentina)' calls GET /v1/conditions; a tester who only has that endpoint runs only that folder. The folder 'Test environment only' needs the CI test setup (fixed clocks, a revoked key).",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
@@ -351,7 +351,7 @@
                   "const b = pm.response.json();",
                   "pm.test(\"72 hours\", () => pm.expect(b.hourly.length).to.eql(72));",
                   "pm.test(\"time zone\", () => pm.expect(b.location.timezone).to.eql(\"America/Argentina/Buenos_Aires\"));",
-                  "pm.test(\"hourly fields with units\", () => pm.expect(b.hourly[0]).to.have.all.keys(\"time\", \"t2m_c\", \"rh2m_pct\", \"wind10m_ms\", \"ssrd_wm2\", \"precip_mm\", \"pm25_ugm3\", \"pm10_ugm3\", \"no2_ugm3\", \"o3_ugm3\"));",
+                  "pm.test(\"hourly fields with units\", () => pm.expect(b.hourly[0]).to.have.all.keys(\"time\", \"t2m_c\", \"rh2m_pct\", \"wind10m_ms\", \"wind10m_dir_deg\", \"ssrd_wm2\", \"precip_mm\", \"wbgt_c\", \"pm25_ugm3\", \"pm10_ugm3\", \"no2_ugm3\", \"o3_ugm3\"));",
                   "pm.test(\"local time offset -03:00\", () => pm.expect(b.hourly[0].time).to.match(/-03:00$/));",
                   "pm.test(\"one status per source\", () => pm.expect(b.data.sources.map(s => s.source)).to.eql([\"smn_wrf\", \"cams_global\", \"era5\"]));",
                   "pm.test(\"source status values\", () => b.data.sources.forEach(s => pm.expect([\"ok\", \"degraded\", \"unavailable\"]).to.include(s.status)));",
@@ -415,7 +415,7 @@
                   "const b = pm.response.json();",
                   "pm.test(\"72 hours\", () => pm.expect(b.hourly.length).to.eql(72));",
                   "pm.test(\"time zone\", () => pm.expect(b.location.timezone).to.eql(\"America/Argentina/Buenos_Aires\"));",
-                  "pm.test(\"hourly fields with units\", () => pm.expect(b.hourly[0]).to.have.all.keys(\"time\", \"t2m_c\", \"rh2m_pct\", \"wind10m_ms\", \"ssrd_wm2\", \"precip_mm\", \"pm25_ugm3\", \"pm10_ugm3\", \"no2_ugm3\", \"o3_ugm3\"));",
+                  "pm.test(\"hourly fields with units\", () => pm.expect(b.hourly[0]).to.have.all.keys(\"time\", \"t2m_c\", \"rh2m_pct\", \"wind10m_ms\", \"wind10m_dir_deg\", \"ssrd_wm2\", \"precip_mm\", \"wbgt_c\", \"pm25_ugm3\", \"pm10_ugm3\", \"no2_ugm3\", \"o3_ugm3\"));",
                   "pm.test(\"local time offset -03:00\", () => pm.expect(b.hourly[0].time).to.match(/-03:00$/));",
                   "pm.test(\"one status per source\", () => pm.expect(b.data.sources.map(s => s.source)).to.eql([\"smn_wrf\", \"cams_global\", \"era5\"]));",
                   "pm.test(\"source status values\", () => b.data.sources.forEach(s => pm.expect([\"ok\", \"degraded\", \"unavailable\"]).to.include(s.status)));",
@@ -469,7 +469,7 @@
                   "const b = pm.response.json();",
                   "pm.test(\"24 hours\", () => pm.expect(b.hourly.length).to.eql(24));",
                   "pm.test(\"time zone\", () => pm.expect(b.location.timezone).to.eql(\"America/Argentina/Buenos_Aires\"));",
-                  "pm.test(\"hourly fields with units\", () => pm.expect(b.hourly[0]).to.have.all.keys(\"time\", \"t2m_c\", \"rh2m_pct\", \"wind10m_ms\", \"ssrd_wm2\", \"precip_mm\", \"pm25_ugm3\", \"pm10_ugm3\", \"no2_ugm3\", \"o3_ugm3\"));",
+                  "pm.test(\"hourly fields with units\", () => pm.expect(b.hourly[0]).to.have.all.keys(\"time\", \"t2m_c\", \"rh2m_pct\", \"wind10m_ms\", \"wind10m_dir_deg\", \"ssrd_wm2\", \"precip_mm\", \"wbgt_c\", \"pm25_ugm3\", \"pm10_ugm3\", \"no2_ugm3\", \"o3_ugm3\"));",
                   "pm.test(\"local time offset -03:00\", () => pm.expect(b.hourly[0].time).to.match(/-03:00$/));",
                   "pm.test(\"one status per source\", () => pm.expect(b.data.sources.map(s => s.source)).to.eql([\"smn_wrf\", \"cams_global\", \"era5\"]));",
                   "pm.test(\"source status values\", () => b.data.sources.forEach(s => pm.expect([\"ok\", \"degraded\", \"unavailable\"]).to.include(s.status)));",

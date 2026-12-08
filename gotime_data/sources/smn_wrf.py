@@ -10,16 +10,17 @@ a single grid point needs the whole field (measured 5 Dec 2026: a 72 h lookup by
 1.8 GB). So we download each run once and rewrite it in small tiles:
 
 prepare()      download the 73 hourly files one at a time (each raw file deleted right after it is
-               cropped), keep our five variables, crop to mainland Argentina and write one NetCDF per
+               cropped), keep our seven variables, crop to mainland Argentina and write one NetCDF per
                run with 64 x 64 point tiles holding all 73 hours. Published only when complete (quality
                gate, see prepare). Keeps the newest run plus one spare.
 read_point()   rows for one location from the newest prepared run: reads one tile per variable.
                No prepared run, or one older than MAX_AGE, raises NotPrepared / Stale so the caller
                can fall back to ECMWF.
 
-Stored values are SMN's raw values. On read: T2, HR2 and magViento10 are instant values at the file
-time; HR2 above 100 % is capped and the row's method says so. PP is the sum over the hour ending at
-the file time (its long_name says "Accumulated", but the values are per hour), and ACSWDNB is
+Stored values are SMN's raw values. On read: T2, HR2, magViento10, dirViento10 (direction the wind
+blows from, degrees; not calibrated, unlike the speed) and PSFC (hPa) are instant values at the file
+time; HR2 above 100 % is capped and the row's method says so. PP is the sum over the hour ending at the
+file time (its long_name says "Accumulated", but the values are per hour), and ACSWDNB is
 accumulated since the run start; both are stored at the START of their hour, as for KNMI and ERA5.
 """
 
@@ -47,7 +48,10 @@ NAME = "smn_wrf"
 BASE_URL = "https://smn-ar-wrf.s3.us-west-2.amazonaws.com"
 MAX_LEAD = 72
 RUN_HOURS = (0, 12)
-VARIABLES = ["T2", "HR2", "magViento10", "PP", "ACSWDNB"]
+VARIABLES = ["T2", "HR2", "magViento10", "PP", "ACSWDNB", "dirViento10", "PSFC"]
+# Kept since 9 Dec 2026 (WBGT, route headwind). Stores written before lack them: they are still served (the
+# values are null; WBGT then uses the standard pressure) and the re-check at scheduler start passes them.
+ADDED_LATER = {"dirViento10", "PSFC"}
 CROP = (-55.1, -21.7, -73.6, -53.6)  # mainland Argentina: lat_min, lat_max, lon_min, lon_max
 TILE = 64  # points per tile side; one tile holds all 73 hours
 MAX_AGE = pd.Timedelta(hours=24)  # from the run (issue) time
@@ -99,8 +103,14 @@ def download(http: httpx.Client, run: pd.Timestamp, lead: int, target: Path) -> 
     return len(r.content)
 
 
-def prepare(run: pd.Timestamp | None = None, now=None, max_lead: int = MAX_LEAD) -> Path:
+def prepare(
+    run: pd.Timestamp | None = None, now=None, max_lead: int = MAX_LEAD, replace: bool = False
+) -> Path:
     """Download one run once and write the tiled Argentina store. Returns the store file.
+
+    A run that is already published is returned as it is, unless replace=True (after VARIABLES changed,
+    `gotime-data prepare smn_wrf --replace`): the new file then takes the old one's place in one atomic
+    rename; a request that already opened the old file keeps reading the old file to the end.
 
     Memory: one raw file is open at a time; the final file is assembled one variable at a time
     (about 150 MB for 73 hours of the crop).
@@ -113,7 +123,8 @@ def prepare(run: pd.Timestamp | None = None, now=None, max_lead: int = MAX_LEAD)
     work = raw_dir() / NAME
     with httpx.Client(timeout=300, follow_redirects=True) as http:
         run = utc(run) if run is not None else latest_run(http, now)
-        if done := prepared.published(NAME, run):  # never rewrite a run a request may be reading
+        done = prepared.published(NAME, run)
+        if done and not replace:  # never rewrite a run a request may be reading
             log.info("SMN WRF %s already prepared", run)
             return done
         work = work / f"{run:%Y%m%d%H}"
@@ -190,7 +201,8 @@ def check_store(path: Path) -> list[str]:
         problems += outside
         for var in VARIABLES:
             if var not in f:
-                problems.append(f"{var} missing")
+                if var not in ADDED_LATER:  # a store from before 9 Dec 2026 is still valid without them
+                    problems.append(f"{var} missing")
                 continue
             problems += city_problems(var, leads, points, lambda i, j, v=f[var]: v[:, i, j])
     return problems
@@ -199,7 +211,8 @@ def check_store(path: Path) -> list[str]:
 def mark_passed(path: Path) -> None:
     """Write the quality record into a store that passed the re-check."""
     with h5py.File(path, "r+") as f:
-        f.attrs["quality"] = json.dumps(prepared.passed(len(f["lead"]), VARIABLES, showcase.city_ids()))
+        stored = [v for v in VARIABLES if v in f]
+        f.attrs["quality"] = json.dumps(prepared.passed(len(f["lead"]), stored, showcase.city_ids()))
 
 
 def write_store(work, run, leads, ys, xs, lat, lon, downloaded) -> tuple[Path | None, list[str]]:
@@ -266,7 +279,9 @@ def read_point(loc_id: str, loc: dict, now=None, store: tuple | None = None) -> 
         if dist > MAX_CELL_DISTANCE_KM:
             raise OutsideDomain(f"outside the domain (nearest SMN WRF point {dist:.0f} km away)")
         leads = f["lead"][:]
-        values = {v: f[v][:, i, j].astype("float64") for v in VARIABLES}
+        values = {
+            v: f[v][:, i, j].astype("float64") if v in f else np.full(len(leads), np.nan) for v in VARIABLES
+        }
         plat, plon = float(f["lat"][i, j]), float(f["lon"][i, j])
         missing = [int(x) for x in f.attrs["missing_leads"]]
     index = pd.DatetimeIndex([run + pd.Timedelta(hours=int(h)) for h in leads])
@@ -285,6 +300,9 @@ def point_frames(loc_id: str, series: dict[str, pd.Series], run, site_id: str) -
         rows(loc_id, "t2m_c", series["T2"], "ok", NAME, "forecast", run, site_id),
         rows(loc_id, "wind10m_ms", series["magViento10"], "ok", NAME, "forecast", run, site_id),
     ]
+    for var, name in (("dirViento10", "wind10m_dir_deg"), ("PSFC", "psfc_hpa")):
+        if series[var].notna().any():  # absent in stores written before 9 Dec 2026: no rows
+            frames.append(rows(loc_id, name, series[var], "ok", NAME, "forecast", run, site_id))
     hr = series["HR2"]
     capped = np.where(hr > 100, "capped at 100 % (SMN value above 100 %)", None)
     rh = rows(loc_id, "rh2m_pct", hr.clip(upper=100), "ok", NAME, "forecast", run, site_id)

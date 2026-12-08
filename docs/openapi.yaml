@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: GOTime API
-  version: 0.4.0
+  version: 0.5.0
   description: |
     DRAFT. Request and response fields are a draft, to agree with the partner. Guidance fields (window,
     intensity_hint, indoor_alternative, reasons) are also a draft, to agree with the health engine.
@@ -17,6 +17,9 @@ info:
     `available_until_utc`; hours after the last available hour are left out of `hourly` (never filled);
     daily air values carry `n_hours` and `complete`; `coverage` states the area per data product
     (weather and air quality: the Argentina domain; local climate: the showcase cities only).
+    0.5.0: /conditions hourly adds `wind10m_dir_deg` (direction the 10 m wind blows from) and `wbgt_c` (wet
+    bulb globe temperature from the hour's forecast weather, Liljegren et al. 2008; an estimate of the
+    environmental heat load, not a personal measure); `methods.wbgt_c` says how it was computed.
 
     Conventions:
     - Units are in field names (`distance_km`, `duration_min`, `forecast_age_h`).
@@ -451,9 +454,20 @@ components:
       description: Draft, to agree with the partner. Units are in the field names.
       type: object
       additionalProperties: false
-      required: [request_id, location, hourly, daily_air, local_climate, pollen, coverage, data]
+      required: [request_id, location, hourly, daily_air, local_climate, pollen, coverage, methods, data]
       properties:
         request_id: {type: string}
+        methods:
+          type: object
+          additionalProperties: false
+          required: [wbgt_c]
+          properties:
+            wbgt_c:
+              type: string
+              description: |
+                How hourly wbgt_c was computed: Liljegren et al. (2008), 10 m wind brought to 2 m with the
+                FAO-56 log profile, radiation split with Erbs et al. (1982). Ends with "pressure 1013.25 hPa
+                (surface pressure missing)" when the standard pressure stood in for the forecast one.
         coverage:
           type: object
           description: |
@@ -497,14 +511,23 @@ components:
           items:
             type: object
             additionalProperties: false
-            required: [time, t2m_c, rh2m_pct, wind10m_ms, ssrd_wm2, precip_mm, pm25_ugm3, pm10_ugm3, no2_ugm3, o3_ugm3]
+            required: [time, t2m_c, rh2m_pct, wind10m_ms, wind10m_dir_deg, ssrd_wm2, precip_mm, wbgt_c, pm25_ugm3, pm10_ugm3, no2_ugm3, o3_ugm3]
             properties:
               time: {type: string, format: date-time, description: Start of the hour, local offset.}
               t2m_c: {$ref: '#/components/schemas/NumberOrNull', description: 2 m temperature (deg C) at the hour.}
               rh2m_pct: {$ref: '#/components/schemas/NumberOrNull', description: 2 m relative humidity (%) at the hour, at most 100.}
               wind10m_ms: {$ref: '#/components/schemas/NumberOrNull', description: 10 m wind speed (m/s) at the hour.}
+              wind10m_dir_deg: {$ref: '#/components/schemas/NumberOrNull', description: 'Direction the 10 m wind blows FROM (degrees, 0 = north, 90 = east) at the hour.'}
               ssrd_wm2: {$ref: '#/components/schemas/NumberOrNull', description: Mean solar radiation at the surface (W/m2) over the hour that starts at `time`.}
               precip_mm: {$ref: '#/components/schemas/NumberOrNull', description: Precipitation (mm) in the hour that starts at `time`.}
+              wbgt_c:
+                $ref: '#/components/schemas/NumberOrNull'
+                description: |
+                  Wet bulb globe temperature (deg C) outdoors in the sun, computed from this hour's
+                  temperature, humidity, wind, solar radiation and surface pressure (see methods.wbgt_c).
+                  An estimate of the environmental heat load at the place, not a measure of a person.
+                  Null when any of its inputs is null (e.g. the last hour of the SMN run, which has no
+                  radiation for the hour after it).
               pm25_ugm3: {$ref: '#/components/schemas/NumberOrNull'}
               pm10_ugm3: {$ref: '#/components/schemas/NumberOrNull'}
               no2_ugm3: {$ref: '#/components/schemas/NumberOrNull'}

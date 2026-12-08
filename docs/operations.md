@@ -103,6 +103,17 @@ with the city, variable and hours (e.g. `salta: PP missing in 2 hour(s), leads 4
 **On scheduler start** the runs already on disk are checked against the gate again (the city list may have
 changed): a run that fails is removed and recorded; a run that passes gets its quality record.
 
+**SMN stores from before API 0.5.0** lack `dirViento10` and `PSFC` (kept since 9 Dec 2026). They pass the
+re-check and are served: wind direction null, WBGT with 1013.25 hPa (`methods.wbgt_c` says so). The next
+prepared run has both. To upgrade the run in use at once, prepare it again in place (one atomic rename; a
+request that already opened the old file reads it to the end):
+
+```bash
+docker compose exec scheduler gotime-data prepare smn_wrf --run <YYYYMMDDHH> --replace   # ~4 min
+```
+
+The store is now ~715 MB per run (~1.4 GB for the run in use plus the spare).
+
 ### Climate cache (container `climate`)
 
 `gotime-ops climate --weekly` runs `gotime-data prepare climate` for every showcase city once when the
@@ -282,6 +293,9 @@ Guarantees, each covered by a test (`tests/test_conditions.py`, "one generation 
   run is one file opened once; a CAMS run's two files are opened together, once.
 - **Publishing never changes a run in place.** A run is written under `<run>.partial` and renamed when it
   passes the gate; a run that is already published is never written again (`prepare` returns it as is).
+  The one exception is done by hand: `prepare smn_wrf --replace` (after the stored variables changed)
+  renames a complete new file over the old one; a request that already opened the old file keeps reading
+  the old file (Linux keeps it until it is closed), so it still sees one run.
 - **Retention never deletes a run that is being read.** Two runs are kept per source. An older run is
   deleted only when the run that replaced it as the newest was published more than 10 min ago
   (`prepared.RETENTION_GRACE_S`); a request reads its run within a second. A run kept for that reason is

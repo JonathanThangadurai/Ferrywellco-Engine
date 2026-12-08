@@ -34,6 +34,10 @@ uv run gotime-data prepare smn_wrf         # newest 00z/12z SMN WRF run once -> 
 uv run gotime-data prepare cams_global     # newest CAMS global run for the Argentina box (~2.5 min, ADS queue)
 uv run gotime-data prepare climate --cities "Buenos Aires,Cordoba"  # ERA5 climate cache (default: showcase cities)
 uv run gotime-data point -34.6037 -58.3816  # one GPS position (Argentina): ~4 s with prepared stores
+uv run gotime-data prepare smn_wrf --run <YYYYMMDDHH> --replace   # prepare a published run again (new variables)
+uv run gotime-data route --file config/sample_route_buenos_aires.geojson --speed 27 --start 2026-12-11T07:00-03:00
+                                          # every 2 km: passing time, WBGT, rain, 10 m headwind (+ = headwind)
+uv run python scripts/demo_snapshot.py    # route over the next 48 h + showcase cities -> plain JSON
 uv run pytest                             # no network; small saved fixtures in tests/fixtures/
 uv run ruff check .
 ```
@@ -129,7 +133,8 @@ curl -s "${H[@]}" localhost:8000/v1/guidance -d '{"location":{"lat":52.37,"lon":
 - `docs/data-interface.md`: how the algorithm reads data (draft, pending health-engine review).
 - `docs/api-design.md`: GOTime API design, stage D1 (draft for review).
 - `docs/engine-interface.md`: where the guidance engine plugs in (draft, to agree with the health engine).
-- `docs/openapi.yaml`: API 0.1.0 draft (to agree with the partner).
+- `docs/openapi.yaml`: API draft (to agree with the partner).
+- `docs/wbgt.md`: how `wbgt_c` is computed, the choices made and the comparison with ECMWF thermofeel.
 - `docs/partner-guide.md`: how the partner app uses the sandbox; `docs/postman/`: Postman collection and environment template.
 - `docs/operations.md`: deploying on the server, keys, alerts, backups.
 - `docs/testing.md`: what runs where and when.
