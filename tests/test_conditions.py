@@ -3,6 +3,8 @@
 import io
 import json
 import logging
+import shutil
+import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -16,6 +18,8 @@ from gotime_api.settings import load_settings
 from gotime_data import climate, prepared
 from gotime_data.sources import cams_global, ecmwf, openaq, smn_wrf
 from tests.api_support import (
+    CAMS_SEA_CELL,
+    CITIES_AR,
     Contract,
     ContractClient,
     synthetic_cams_store,
@@ -50,8 +54,9 @@ def stores(storage, monkeypatch):
 class Api:
     def __init__(self, tmp_path, monkeypatch, now=NOW, **settings_changes):
         monkeypatch.setenv("GOTIME_API_KEYS_FILE", str(tmp_path / "keys" / "api_keys.json"))
-        settings_changes = {"serving_mode": "conditions"} | settings_changes  # no snapshot in these tests
-        self.settings = replace(load_settings(), keys_reload_s=0, **settings_changes)
+        # no snapshot in these tests; keys re-read on every request unless a test sets keys_reload_s
+        settings_changes = {"serving_mode": "conditions", "keys_reload_s": 0} | settings_changes
+        self.settings = replace(load_settings(), **settings_changes)
         self.key_id, self.key = create_key(self.settings.keys_file, "test-partner", "sandbox")
         self.now = now
         app = create_app(self.settings, clock=lambda: self.now, reload_in_background=False)
@@ -292,6 +297,54 @@ def test_no_coordinates_in_logs(api):
         assert not any(f in text for f in forbidden), line
 
 
+def test_no_query_string_in_logs(api, caplog):
+    """The request line has the path only; nothing logged carries the query string."""
+    caplog.set_level(logging.DEBUG)
+    api.get(hours=2, **BA)
+    api.get(lat="abc", lon=-58.3816)
+    lines = [r for r in caplog.records if r.name != "httpx"]  # the test client logs its own request URL
+    request_lines = [r for r in lines if r.getMessage() == "request"]
+    assert [r.fields["route"] for r in request_lines] == ["/v1/conditions"] * 2
+    for r in lines:
+        text = r.getMessage() + json.dumps(getattr(r, "fields", {}), default=str)
+        assert "lat=" not in text and "?" not in text and "58.38" not in text
+
+
+def test_sandbox_key_in_conditions_mode_reaches_only_conditions(stores, tmp_path, monkeypatch):
+    api = Api(tmp_path, monkeypatch, serving_mode="conditions")
+    auth = {"Authorization": f"Bearer {api.key}"}
+    assert api.get(hours=1, **BA).status_code == 200
+    for method, path in [
+        ("get", "/v1/coverage"),
+        ("post", "/v1/guidance"),
+        ("get", "/v1/guidance"),
+        ("get", "/v1/conditions/extra"),
+        ("get", "/v1/snapshot"),
+        ("get", "/docs"),
+        ("get", "/openapi.yaml"),
+        ("get", "/openapi.json"),
+    ]:
+        r = getattr(api.client, method)(path, headers=auth)
+        assert r.status_code in (404, 405), (path, r.status_code)
+        assert "hourly" not in r.text
+    assert api.client.get("/v1/health").status_code == 200  # no key needed, no data in it
+
+
+def test_revoking_a_key_takes_effect_without_a_restart(stores, tmp_path, monkeypatch):
+    from gotime_api import auth as auth_module
+    from gotime_api.auth import revoke_key
+
+    api = Api(tmp_path, monkeypatch, keys_reload_s=5)  # the default reload interval
+    clock = {"t": auth_module.time.monotonic()}
+    monkeypatch.setattr(auth_module.time, "monotonic", lambda: clock["t"])
+    assert api.get(hours=1, **BA).status_code == 200
+    assert revoke_key(api.settings.keys_file, api.key_id)  # right after the last write: same clock tick
+    clock["t"] += 6  # the API checks the keys file every 5 s
+    r = api.get(hours=1, **BA)
+    assert r.status_code == 401 and r.json()["code"] == "unauthorized"
+    assert api.get(hours=1, **BA).status_code == 401
+
+
 def test_responses_were_contract_checked():
     assert CONTRACT.checked > 15
 
@@ -315,3 +368,193 @@ def test_store_not_ready_then_ready(stores, tmp_path, monkeypatch):
     synthetic_smn_store(SMN_RUN)
     api.now = NOW + timedelta(minutes=1)
     assert api.get(**BA).json()["hourly"][0]["t2m_c"] == 26.0
+
+
+# ---------------------------------------------------------------- time semantics
+
+
+def test_each_source_says_which_hours_its_run_has(api):
+    sources = {s["source"]: s for s in api.get(**BA).json()["data"]["sources"]}
+    assert sources["smn_wrf"]["available_from_utc"] == "2026-12-05T12:00:00Z"
+    assert sources["smn_wrf"]["available_until_utc"] == "2026-12-08T12:00:00Z"  # run + 72 h
+    assert sources["cams_global"]["available_from_utc"] == "2026-12-05T00:00:00Z"
+    assert sources["cams_global"]["available_until_utc"] == "2026-12-10T00:00:00Z"  # run + 120 h
+    assert "available_until_utc" not in sources["era5"]
+
+
+def test_hours_past_the_newest_run_are_absent(stores, tmp_path, monkeypatch):
+    """Only SMN prepared: the list stops at the SMN run's last hour (never filled up to `hours`)."""
+    for path in prepared.runs("cams_global"):
+        shutil.rmtree(path)
+    body = Api(tmp_path, monkeypatch).get(**BA).json()
+    hourly = body["hourly"]
+    assert hourly[0]["time"] == "2026-12-05T15:00:00-03:00"  # the current hour (18:30 UTC)
+    assert len(hourly) == 67 and hourly[-1]["time"] == "2026-12-08T09:00:00-03:00"  # 12z, SMN run + 72 h
+    assert hourly[-1]["t2m_c"] is not None and hourly[-1]["pm25_ugm3"] is None
+    assert all(d["n_hours"] == 0 and d["complete"] is False for d in body["daily_air"])
+    assert all(d["pm25_ugm3_max_mean24h"] is None for d in body["daily_air"])
+
+
+def test_no_forecast_source_means_no_hours(storage, tmp_path, monkeypatch):
+    synthetic_climate_cache([BA_POINT])
+    body = Api(tmp_path, monkeypatch).get(**BA).json()
+    assert body["hourly"] == [] and body["daily_air"] == []
+
+
+def test_daily_values_say_how_many_hours_they_rest_on(storage, tmp_path, monkeypatch):
+    """CAMS 12z run = 09:00 local: the first local date has 15 hours of it, the next ones all 24."""
+    run = pd.Timestamp("2026-12-04T12:00", tz="UTC")
+    synthetic_smn_store(run)
+    synthetic_cams_store(run)
+    synthetic_climate_cache([BA_POINT])
+    api = Api(tmp_path, monkeypatch, now=datetime(2026, 12, 5, 0, 30, tzinfo=UTC))  # 21:30 local, 4 Dec
+    daily = {d["date"]: d for d in api.get(**BA).json()["daily_air"]}
+    assert (daily["2026-12-04"]["n_hours"], daily["2026-12-04"]["complete"]) == (15, False)
+    assert (daily["2026-12-05"]["n_hours"], daily["2026-12-05"]["complete"]) == (24, True)
+
+
+# ---------------------------------------------------------------- coverage per data product
+
+SANTIAGO_DEL_ESTERO = (-27.79, -64.26)  # inland, not a showcase city
+COAST = {"lat": -34.78, "lon": -58.42}  # nearest CAMS cell is sea (CAMS_SEA_CELL): a land cell is used
+
+
+def test_coverage_is_stated_per_data_product(api):
+    assert api.get(hours=1, **BA).json()["coverage"] == {
+        "weather": {"source": "smn_wrf", "area": "argentina_domain"},
+        "air_quality": {"source": "cams_global", "area": "argentina_domain"},
+        "climate": {"source": "era5", "area": "showcase_cities"},
+    }
+
+
+def test_inland_point_that_is_not_a_showcase_city(stores, tmp_path, monkeypatch):
+    synthetic_smn_store(SMN_RUN, centres=(*CITIES_AR.values(), SANTIAGO_DEL_ESTERO))
+    lat, lon = SANTIAGO_DEL_ESTERO
+    body = Api(tmp_path, monkeypatch).get(hours=3, lat=lat, lon=lon).json()
+    sources = {s["source"]: s for s in body["data"]["sources"]}
+    assert sources["smn_wrf"]["status"] == sources["cams_global"]["status"] == "ok"  # weather and air
+    assert body["hourly"][0]["t2m_c"] == 26.0 and body["hourly"][0]["pm25_ugm3"] == 12.0
+    assert body["local_climate"] == {
+        "status": "unavailable",
+        "reason": "not_prepared",
+    }  # climate: cities only
+    assert sources["era5"] == {"source": "era5", "status": "unavailable", "reason": "not_prepared"}
+
+
+def test_coastal_point_gets_a_land_cell(api):
+    body = api.get(hours=1, **COAST).json()
+    cams = next(p for p in body["location"]["grid_points"] if p["source"] == "cams_global")
+    assert (cams["lat"], cams["lon"]) != CAMS_SEA_CELL and cams["distance_km"] < 60
+    assert body["hourly"][0]["pm25_ugm3"] == 12.0 and body["hourly"][0]["t2m_c"] == 26.0
+
+
+@pytest.mark.parametrize(
+    ("lat", "smn"),
+    [(-34.82, "ok"), (-34.86, "unavailable")],  # 2 km and 7 km past the edge row of the BA patch (-34.8)
+)
+def test_point_on_the_smn_grid_edge(api, lat, smn):
+    body = api.get(hours=1, lat=lat, lon=-58.42).json()
+    sources = {s["source"]: s for s in body["data"]["sources"]}
+    assert sources["smn_wrf"]["status"] == smn and sources["cams_global"]["status"] == "ok"
+    if smn == "unavailable":
+        assert sources["smn_wrf"]["reason"] == "not_covered"
+        assert body["hourly"][0]["t2m_c"] is None and body["hourly"][0]["pm25_ugm3"] == 12.0
+
+
+@pytest.mark.parametrize("point", [(52.37, 4.9), (-55.2, -68.3), (-21.6, -60.0), (-40.0, -52.0)])
+def test_point_outside_the_domain_is_422(api, point):
+    r = api.get(hours=1, lat=point[0], lon=point[1])
+    assert r.status_code == 422 and r.json()["code"] == "not-covered"
+
+
+# ---------------------------------------------------------------- one generation per source
+
+
+def test_one_request_reads_one_run_per_source(stores, tmp_path, monkeypatch):
+    """Two newer runs are published (and retention runs) while a request is between choosing its runs
+    and reading them: the request still reads, and reports, only the runs it chose."""
+    import h5py
+
+    with h5py.File(prepared.runs("smn_wrf")[-1], "r+") as f:
+        del f.attrs["quality"]  # the chosen run: not_checked; the newer ones: passed
+    real_newest = prepared.newest
+
+    def newest_then_publish(source, max_age, now=None):
+        chosen = real_newest(source, max_age, now)
+        if source == "smn_wrf":
+            for hours in (6, 12):
+                synthetic_smn_store(SMN_RUN + pd.Timedelta(hours=hours))
+            assert prepared.remove_old("smn_wrf") == []  # replaced seconds ago: kept
+        return chosen
+
+    monkeypatch.setattr(prepared, "newest", newest_then_publish)
+    body = Api(tmp_path, monkeypatch).get(hours=1, **BA).json()
+    smn = next(s for s in body["data"]["sources"] if s["source"] == "smn_wrf")
+    assert smn["issue_time"] == "2026-12-05T12:00:00Z" and smn["status"] == "ok"
+    assert smn["run_quality"] == "not_checked"  # the quality of the run that was read, not the newest
+    assert body["hourly"][0]["t2m_c"] == 26.0
+    assert len(prepared.runs("smn_wrf")) == 3
+
+
+def test_retention_deletes_only_after_the_grace_time(stores):
+    for hours in (6, 12):
+        synthetic_smn_store(SMN_RUN + pd.Timedelta(hours=hours))
+    oldest = prepared.runs("smn_wrf")[0]
+    assert prepared.remove_old("smn_wrf") == []
+    later = time.time() + prepared.RETENTION_GRACE_S + 1
+    assert prepared.remove_old("smn_wrf", now_s=later) == [oldest.name]
+    assert [p.name for p in prepared.runs("smn_wrf")] == ["2026120518.nc", "2026120600.nc"]
+
+
+def test_a_published_run_is_never_written_again(storage, monkeypatch):
+    synthetic_cams_store(CAMS_RUN)
+
+    def no_download(*a, **k):
+        raise AssertionError("a published run must not be downloaded or replaced")
+
+    monkeypatch.setattr(cams_global, "fetch_lsm", no_download)
+    monkeypatch.setattr(cams_global, "ads_retrieve", no_download)
+    folder = prepared.runs("cams_global")[-1]
+    assert cams_global.prepare(CAMS_RUN) == folder
+
+
+def test_key_store_sees_a_revocation_with_the_same_mtime(tmp_path):
+    """Linux file times move in clock ticks: a revoke right after a create can keep the mtime."""
+    import os
+
+    from gotime_api.auth import KeyStore, revoke_key
+
+    path = tmp_path / "api_keys.json"
+    key_id, key = create_key(path, "p", "sandbox")
+    before = path.stat().st_mtime_ns
+    store = KeyStore(path, reload_s=0)
+    assert store.verify(f"Bearer {key}").key_id == key_id
+    revoke_key(path, key_id)
+    os.utime(path, ns=(before, before))  # same mtime as before the revoke
+    with pytest.raises(Exception, match="401|unauthorized"):
+        store.verify(f"Bearer {key}")
+
+
+def test_concurrent_requests_read_the_stores_one_at_a_time(stores, monkeypatch):
+    """Store reads never overlap within a process (the NetCDF/HDF5 libraries are not thread-safe)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from gotime_data import point
+
+    active, overlaps = [0], []
+    real = cams_global.read_point
+
+    def counting(*a, **k):
+        active[0] += 1
+        overlaps.append(active[0])
+        try:
+            time.sleep(0.01)
+            return real(*a, **k)
+        finally:
+            active[0] -= 1
+
+    monkeypatch.setattr(cams_global, "read_point", counting)
+    with ThreadPoolExecutor(10) as pool:
+        results = list(pool.map(lambda _: point.lookup_prepared(*BA_POINT, 3, NOW), range(20)))
+    assert max(overlaps) == 1 and len(results) == 20
+    assert all(r.sources["cams_global"] == "ok" for r in results)

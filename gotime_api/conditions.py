@@ -7,6 +7,15 @@ reported as unavailable (not_prepared). OpenAQ is never used here (internal only
 depends on the clock and the stores, not on a snapshot.
 
 Coordinates are rounded to 2 decimals on arrival (as for /v1/guidance) and never logged.
+
+Time: `hours` counts from the current hour (UTC hour that contains the request time). Each forecast source
+reports the hours its run has values for (available_from_utc .. available_until_utc). Hours after the
+last hour any source has are left out of `hourly` (never filled); inside the range, a source without a
+value for an hour gives null. Each daily value says how many hours of that local date it rests on
+(n_hours) and whether the date is complete.
+
+Coverage per data product (COVERAGE): weather and air quality for the whole prepared mainland Argentina
+domain; local climate only for the cached ERA5 cells (the showcase cities).
 """
 
 import math
@@ -26,6 +35,11 @@ PARAMS = {"lat", "lon", "hours"}
 FORECAST_SOURCES = ("smn_wrf", "cams_global")
 REASONS = {"not prepared": "not_prepared", "stale": "stale", "outside": "not_covered"}
 DAILY = ["pm25_ugm3_max_mean24h", "pm10_ugm3_max_mean24h", "no2_ugm3_max_mean24h", "o3_ugm3_max_mean8h"]
+COVERAGE = {
+    "weather": {"source": "smn_wrf", "area": "argentina_domain"},
+    "air_quality": {"source": "cams_global", "area": "argentina_domain"},
+    "climate": {"source": "era5", "area": "showcase_cities"},
+}
 
 
 def _number(query, name: str, low: float, high: float, errors: list, integer=False, default=None):
@@ -78,6 +92,10 @@ def _quality(report: dict) -> dict:
     return out
 
 
+def _utc(t: pd.Timestamp) -> str:
+    return t.tz_convert("UTC").isoformat().replace("+00:00", "Z")
+
+
 def source_status(result, settings: Settings, now: datetime) -> list[dict]:
     """ok / degraded (by data age, serving.yaml freshness_h) / unavailable with a reason code.
 
@@ -103,6 +121,7 @@ def source_status(result, settings: Settings, now: datetime) -> list[dict]:
                 "forecast_age_h": round(age_h, 1),
                 "run_quality": report.get("run_quality", "not_checked"),
             }
+            | _available(result, source)
             | _quality(report)
         )
     era5 = result.sources.get("era5", "failed")
@@ -114,6 +133,29 @@ def source_status(result, settings: Settings, now: datetime) -> list[dict]:
     return out
 
 
+def _available(result, source: str) -> dict:
+    """First and last hour (UTC, start of the hour) with a value in the run that was read."""
+    if source not in result.available:
+        return {}
+    first, last = result.available[source]
+    return {"available_from_utc": _utc(first), "available_until_utc": _utc(last)}
+
+
+def hour_index(result, start: pd.Timestamp, hours: int) -> pd.DatetimeIndex:
+    """`hours` hours from the current hour, cut after the last hour any source has a value for (UTC)."""
+    index = pd.date_range(start, periods=hours, freq="h")
+    if not result.available:
+        return index[:0]
+    last = max(until for _, until in result.available.values())
+    return index[index <= last]
+
+
+def day_hours(d, tz: str) -> int:
+    """Hours in the local date d (24, or 23/25 on a daylight saving change)."""
+    day = pd.date_range(pd.Timestamp(d).tz_localize(tz), periods=2, freq="D")
+    return int((day[1] - day[0]).total_seconds() // 3600)
+
+
 def build(lat: float, lon: float, hours: int, settings: Settings, now: datetime, request_id: str):
     """The response body and the fields for the request log line (no coordinates)."""
     if not in_argentina(lat, lon):
@@ -121,7 +163,7 @@ def build(lat: float, lon: float, hours: int, settings: Settings, now: datetime,
     result = lookup_prepared(lat, lon, hours, now)
     tz = result.tz
     start = pd.Timestamp(now).tz_convert("UTC").floor("h")
-    index = pd.date_range(start, periods=hours, freq="h").tz_convert(tz)
+    index = hour_index(result, start, hours).tz_convert(tz)
     table = result.table()
     table = table.reindex(index) if not table.empty else pd.DataFrame(index=index)
     hourly = [
@@ -132,8 +174,15 @@ def build(lat: float, lon: float, hours: int, settings: Settings, now: datetime,
     ]
     dates = sorted(set(index.date))
     daily = result.daily.reindex(dates) if not result.daily.empty else pd.DataFrame(index=dates)
+    counted = daily["n_hours"].fillna(0) if "n_hours" in daily else pd.Series(0, index=dates)
+    n_hours = {d: int(counted[d]) for d in dates}  # 0 for a date the CAMS run does not reach
     daily_air = [
-        {"date": d.isoformat(), **{c: _value(daily.at[d, c]) if c in daily else None for c in DAILY}}
+        {
+            "date": d.isoformat(),
+            **{c: _value(daily.at[d, c]) if c in daily else None for c in DAILY},
+            "n_hours": n_hours[d],
+            "complete": n_hours[d] == day_hours(d, tz),
+        }
         for d in dates
     ]
     sources = source_status(result, settings, now)
@@ -155,6 +204,7 @@ def build(lat: float, lon: float, hours: int, settings: Settings, now: datetime,
         "daily_air": daily_air,
         "local_climate": local_climate(result.climate, result.sources.get("era5")),
         "pollen": {"status": "not_assessed"},
+        "coverage": COVERAGE,
         "data": {
             "status": worst,
             "sources": sources,

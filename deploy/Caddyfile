@@ -1,7 +1,26 @@
 # Caddy: HTTPS (automatic certificates), reverse proxy to the API, request size limit.
-# GOTIME_DOMAIN and ACME_EMAIL come from /etc/gotime/gotime.env. No access log is written (it would hold IPs).
+# GOTIME_DOMAIN and ACME_EMAIL come from /etc/gotime/gotime.env.
+#
+# Logging, set explicitly: no access log (no `log` directive in the site block), so requests are not
+# logged at all. Caddy's own log (errors, certificates) goes to stderr as JSON at level WARN; any request
+# it describes (e.g. a 502 when the API is down) has its URI (query string = coordinates), headers (API
+# key) and client address removed. Checked in CI (privacy step).
 {
 	email {$ACME_EMAIL}
+	log default {
+		output stderr
+		level WARN
+		format filter {
+			wrap json
+			fields {
+				request>uri delete
+				request>headers delete
+				request>remote_ip delete
+				request>remote_port delete
+				request>client_ip delete
+			}
+		}
+	}
 }
 
 {$GOTIME_DOMAIN} {

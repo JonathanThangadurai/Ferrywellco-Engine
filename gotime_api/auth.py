@@ -90,19 +90,27 @@ def revoke_key(path: Path, key_id: str) -> bool:
 
 
 class KeyStore:
-    """The keys file in memory; re-read when its modification time changes (checked every few seconds)."""
+    """The keys file in memory; re-read when the file changes (checked every reload_s seconds), so a new
+    or revoked key takes effect within reload_s without a restart.
+
+    "Changes" = another inode, size or modification time: write_keys replaces the file (new inode), so
+    two writes within one file-system clock tick (create, then revoke) are still seen."""
 
     def __init__(self, path: Path, reload_s: float = 5):
         self.path, self.reload_s = path, reload_s
-        self._mtime: float | None = None
+        self._version: tuple | None = None
         self._checked = 0.0
         self.keys: dict[str, KeyRecord] = {}
         self.reload()
 
     def reload(self) -> None:
-        mtime = self.path.stat().st_mtime if self.path.exists() else None
-        if mtime != self._mtime:
-            self.keys, self._mtime = read_keys(self.path), mtime
+        try:
+            st = self.path.stat()
+            version = (st.st_ino, st.st_size, st.st_mtime_ns)
+        except FileNotFoundError:
+            version = None
+        if version != self._version:
+            self.keys, self._version = read_keys(self.path), version
         self._checked = time.monotonic()
 
     def verify(self, authorization: str | None) -> KeyRecord:

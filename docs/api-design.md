@@ -115,7 +115,8 @@ manifest, because the age grows while the snapshot is served. Thresholds are in 
 - **Target:** p95 < 100 ms at the server for `POST /v1/guidance`, measured from the in-memory snapshot
   (lookup + `choose`, which works over at most 25 hourly values).
 - **Budgets:** `choose` < 5 ms; snapshot reload < 5 s, off the request path; precompute < 2 min per cycle.
-- **Measured** on 2026-11-19 (MacBook M1 Pro, 8 cores), using `scripts/load_test.py` against `gotime-api serve`.
+- **Measured** on 2026-11-19 (MacBook M1 Pro, 8 cores), using the guidance version of `scripts/load_test.py`
+  (in git history before 0.4.0; the script now tests `/v1/conditions`) against `gotime-api serve`.
   The snapshot came from real ECMWF and CAMS data (18 Nov 00 UTC) for both cities. Requests mixed locations,
   dates, activities, durations and time ranges, and were all valid (200).
 
@@ -196,7 +197,7 @@ never echo input values.
 
 Open questions: health engine (`engine-interface.md`) and partner integration (`partner-guide.md`).
 
-## 11. Conditions endpoint (Argentina test, API 0.2.0; changed in 0.3.0)
+## 11. Conditions endpoint (Argentina test, API 0.2.0; changed in 0.3.0 and 0.4.0)
 
 `GET /v1/conditions?lat=&lon=&hours=` lets an external tester see the data behind guidance for one point in
 mainland Argentina (`openapi.yaml`, `partner-guide.md`). It is a tester endpoint for the showcase, not
@@ -217,6 +218,23 @@ snapshot, so it works without precompute.
   with city, variable and hours (`<root>/prepared/<source>/status.json`). Runs on disk are re-checked when
   the scheduler starts. Each available source reports `run_quality` (`passed`, or
   `not_checked` for runs prepared before the gate) and `rejected_run` when a newer run was rejected.
+- **Time semantics (0.4.0):** `hours` counts from the current hour (the UTC hour that contains the request
+  time; shown in local time). Each available forecast source reports `available_from_utc` and
+  `available_until_utc`: the first and last hour with a value in the run that was read. `hourly` stops at
+  the last hour any source has, so it can be shorter than `hours` (empty when no forecast source is
+  available); hours are never filled or extended. Inside that range a source without a value gives `null`
+  (weather ends at SMN run + 72 h, air quality goes on to CAMS run + 120 h). Daily air values come from
+  every hour of the CAMS run (also before the current hour) and carry `n_hours` (hours of that local date
+  with every air variable) and `complete` (`n_hours` = the hours of the local date, 24 in Argentina).
+- **Coverage per data product (0.4.0):** `coverage` in every response. Weather (`smn_wrf`) and air quality
+  (`cams_global`): `argentina_domain`, the whole prepared mainland Argentina domain (SMN 4 km grid; a point
+  more than 5 km from an SMN point, e.g. at the edge of the grid, gets weather `unavailable`,
+  `not_covered`; CAMS takes the nearest land cell, also on the coast). Local climate (`era5`):
+  `showcase_cities`, only the cached ERA5 cells of the showcase cities; any other point gets
+  `not_prepared` (the forecast is still returned). Outside the Argentina box: `422 not-covered`.
+- **One generation per source:** a request resolves each source's newest run once and reads data, status,
+  run quality and available hours from that run only; retention does not delete a run a request may still
+  be reading (`operations.md`, "Run consistency").
 - **No ETag, no 304:** the answer depends on the clock and the stores, not on a snapshot.
   `Cache-Control: private, max-age=300`.
 - **Serving mode** (`serving_mode` in `config/serving.yaml`, or `GOTIME_SERVING_MODE`): `guidance` serves
@@ -233,8 +251,12 @@ snapshot, so it works without precompute.
 - **Errors:** query values are checked strictly (unknown parameters too) and give `400 invalid-request`
   with field names only; outside the Argentina box `422 not-covered`; key and rate limit as everywhere.
 - **Speed (laptop, real stores, 5 Dec 2026):** 0.15 s per request after the first (0.66 s cold start).
+  Load test for the server: `scripts/load_test.py` (1, 5, 10, 20 clients; `operations.md`).
 - **Privacy:** the point arrives in the query string, so it is part of the URL. Our request log records only
-  the route (no query), and Caddy writes no access log. Anything in front of us that logs URLs (e.g. a
-  tunnel provider) can see the point; use test points there (`operations.md`).
+  the route (no query; tested), and Caddy writes no access log; its own error log has the request URI,
+  headers and client address removed (explicit `log` block in `deploy/Caddyfile`, checked in CI).
+  Anything in front of us that logs URLs (e.g. a tunnel provider) can see the point; use test points
+  there (`operations.md`). A sandbox key in conditions mode reaches only `/v1/conditions` (the other
+  routes do not exist: 404); a revoked key is refused (401) within `keys_reload_s` (5 s), no restart.
 - Grid points: the SMN point and the CAMS land cell (CAMS's own land-sea mask), with the distance from the
   rounded point. The CAMS `:coastal` alternative cell is not shown.

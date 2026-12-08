@@ -1,4 +1,4 @@
-"""Command line: gotime-ops scheduler | monitor | climate | quality | backup | restore | source-check
+"""Command line: gotime-ops scheduler | monitor | climate | quality | backup | restore | offsite-copy | ...
 
 scheduler            run the forecast schedule forever (fetch, ingest, quality, precompute; hourly
                      observations; daily clean and backup)
@@ -7,6 +7,8 @@ climate [--weekly]   ERA5 climate cache for the showcase cities, with a hard tim
                      then every Monday 04:00 UTC (compose service `climate`); pings HC_PING_PREPARE_CLIMATE
 quality <source>     run the data quality checks for the newest cycle of a forecast source
 backup | restore     copy archive/, meta/ and climatology/ to or from GOTIME_BACKUP_TARGET
+offsite-copy         copy the API key records and the climate cache to --target (or GOTIME_OFFSITE_TARGET),
+                     a folder or an fsspec URL; by hand, not scheduled
 source-check <src>   live access and format check of one source (prints OK/FAILED and a reason)
 """
 
@@ -31,6 +33,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("backup")
     restore = sub.add_parser("restore")
     restore.add_argument("--climatology-to", help="also restore climatology/ into this folder")
+    sub.add_parser("offsite-copy").add_argument("--target", help="folder or fsspec URL (s3://...)")
     sub.add_parser("source-check").add_argument("source")
     args = parser.parse_args(argv)
 
@@ -74,6 +77,10 @@ def main(argv: list[str] | None = None) -> int:
         from .backup import restore
 
         print(restore(args.climatology_to))
+    elif args.command == "offsite-copy":
+        from .offsite import copy
+
+        print(copy(args.target))
     elif args.command == "source-check":
         from .source_check import check
 

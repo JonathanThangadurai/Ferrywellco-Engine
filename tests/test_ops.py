@@ -199,7 +199,7 @@ def test_scheduler_ingests_checks_and_precomputes(storage, monkeypatch, pings):
 
     monkeypatch.setattr(scheduler, "SOURCES", {n: FakeSource(n) for n in ("ecmwf", "cams_eu", "cams_global")})
     monkeypatch.setattr(scheduler, "ingest", lambda name: 0)
-    monkeypatch.setattr(scheduler, "run_slot_jobs", lambda now, state: None)
+    monkeypatch.setattr(scheduler, "run_slot_jobs", lambda now, state, observations=True: None)
     monkeypatch.setattr(scheduler.prepare_jobs, "tick", lambda now: None)  # tested below
 
     scheduler.tick(utc("2026-11-19 09:50"))
@@ -219,6 +219,22 @@ def test_scheduler_ingests_checks_and_precomputes(storage, monkeypatch, pings):
         scheduler.tick(utc(t))
     fails = [c for c in pings if c[1].endswith("/fail") and b"cams_global|2026-11-19T00" in c[2]]
     assert len(fails) == 1
+
+
+def test_conditions_mode_skips_the_city_forecast_cycle_jobs(storage, monkeypatch):
+    """GOTIME_SERVING_MODE=conditions: no ECMWF/CAMS EU ingest, no precompute, no observations; the
+    prepare jobs and the daily retention/backup still run."""
+    monkeypatch.setenv("GOTIME_SERVING_MODE", "conditions")
+    monkeypatch.setattr(scheduler, "try_cycle", lambda *a: pytest.fail("cycle job in conditions mode"))
+    monkeypatch.setattr(scheduler, "fail_cycle", lambda *a: pytest.fail("cycle job in conditions mode"))
+    monkeypatch.setattr(scheduler, "SOURCES", {})  # an observation fetch would raise KeyError
+    daily, ticks = [], []
+    monkeypatch.setattr("gotime_data.store.clean", lambda: daily.append("clean"))
+    monkeypatch.setattr(scheduler.prepare_jobs, "tick", ticks.append)
+    for t in ("2026-11-19 03:15", "2026-11-19 09:50", "2026-11-19 12:10", "2026-11-19 18:16"):
+        scheduler.tick(utc(t))
+    assert daily == ["clean"] and len(ticks) == 4
+    assert scheduler.load_state()["cycles"] == {} and "observations" not in scheduler.load_state()["slots"]
 
 
 # ---------------------------------------------------------------- monitor
@@ -261,6 +277,37 @@ def test_backup_and_restore(storage, tmp_path, monkeypatch):
     (storage / "archive" / "hourly" / "part.parquet").unlink()
     backup.restore()
     assert (storage / "archive" / "hourly" / "part.parquet").read_bytes() == b"x" * 10
+
+
+def test_offsite_copy_of_keys_and_climate_cache(storage, tmp_path, monkeypatch, capsys):
+    from gotime_api.auth import create_key, read_keys, revoke_key
+    from gotime_ops import cli, offsite
+    from tests.api_support import synthetic_climate_cache
+
+    keys = tmp_path / "keys" / "api_keys.json"
+    monkeypatch.setenv("GOTIME_API_KEYS_FILE", str(keys))
+    key_id, secret = create_key(keys, "showcase", "sandbox")
+    synthetic_climate_cache()
+    target = tmp_path / "offsite"
+    assert cli.main(["offsite-copy", "--target", str(target)]) == 0
+    out = capsys.readouterr().out
+    assert "'api_keys': 1" in out and secret not in out  # counts only
+    assert (target / "api_keys" / "api_keys.json").read_bytes() == keys.read_bytes()
+    assert len(list((target / "era5_climate").glob("*.json"))) == 11
+    revoke_key(keys, key_id)  # a later copy carries the revocation (same size or not)
+    monkeypatch.setenv("GOTIME_OFFSITE_TARGET", str(target))
+    offsite.copy()
+    assert read_keys(target / "api_keys" / "api_keys.json")[key_id].revoked
+
+
+def test_offsite_copy_needs_a_target_and_the_keys(storage, tmp_path, monkeypatch):
+    from gotime_ops import offsite
+
+    monkeypatch.setenv("GOTIME_API_KEYS_FILE", str(tmp_path / "missing.json"))
+    with pytest.raises(RuntimeError, match="no target"):
+        offsite.copy()
+    with pytest.raises(RuntimeError, match="API keys file not found"):
+        offsite.copy(str(tmp_path / "offsite"))
 
 
 # ---------------------------------------------------------------- API metrics and test clock

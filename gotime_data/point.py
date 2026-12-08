@@ -23,6 +23,7 @@ import logging
 import math
 import os
 import tempfile
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,6 +44,10 @@ OPENAQ_RADIUS_KM = 25
 # Mainland Argentina, roughly. All of it is on UTC-3 without daylight saving time.
 ARGENTINA_BOX = (-55.1, -21.7, -73.6, -53.6)  # lat_min, lat_max, lon_min, lon_max
 ARGENTINA_TZ = "America/Argentina/Buenos_Aires"
+# The API runs lookup_prepared in a thread pool (FastAPI sync endpoint). The NetCDF/HDF5 C libraries are
+# not thread-safe: two threads opening store files at once crashed the process (segfault, CI load test,
+# 8 Dec 2026). So the prepared-store reads take turns within a process (~0.1 s per request).
+STORE_READ_LOCK = threading.Lock()
 WEATHER = ["t2m_c", "rh2m_pct", "wind10m_ms", "ssrd_wm2", "precip_mm"]
 AIR = ["pm25_ugm3", "pm10_ugm3", "no2_ugm3", "o3_ugm3"]
 
@@ -61,6 +66,8 @@ class PointResult:
     sources: dict[str, str]
     observed: pd.DataFrame = field(default_factory=empty_hourly)
     quality: dict[str, dict] = field(default_factory=dict)  # per prepared source: prepared.quality_report
+    # per prepared source: first and last valid hour (UTC) with a value in the run that was read
+    available: dict[str, tuple[pd.Timestamp, pd.Timestamp]] = field(default_factory=dict)
 
     def table(self) -> pd.DataFrame:
         """One row per local hour, one column per variable; weather from SMN WRF where it has a value."""
@@ -217,10 +224,13 @@ def lookup_prepared(lat: float, lon: float, hours: int = 72, now=None) -> PointR
     tz = default_tz(lat, lon)
     loc = ad_hoc_location(lat, lon, tz)
     status: dict[str, str] = {}
-    frames, site_frames, clim = [], [], {}
-    for name, read in (("smn_wrf", smn_wrf.read_point), ("cams_global", cams_global.read_point)):
+    frames, site_frames, clim, served, available = [], [], {}, {}, {}
+    for name, module in (("smn_wrf", smn_wrf), ("cams_global", cams_global)):
         try:
-            batch = read(POINT_ID, loc, now)
+            # One generation per source: the run is resolved once here; data and quality both use it.
+            served[name] = prepared.newest(name, module.MAX_AGE, now)
+            with STORE_READ_LOCK:
+                batch = module.read_point(POINT_ID, loc, now, store=served[name])
         except (prepared.NotPrepared, prepared.Stale, prepared.OutsideDomain) as exc:
             status[name] = str(exc)
             continue
@@ -231,12 +241,16 @@ def lookup_prepared(lat: float, lon: float, hours: int = 72, now=None) -> PointR
             status[name] = f"failed: {type(exc).__name__}"
             continue
         status[name] = "ok"
+        rows = default_cells(batch.hourly)
+        times = rows.loc[rows["value"].notna(), "valid_time_utc"]
+        if not times.empty:
+            available[name] = (times.min(), times.max())
         frames.append(batch.hourly)
         site_frames.append(batch.sites)
     quality = {}
     for name in ("smn_wrf", "cams_global"):
         try:
-            quality[name] = prepared.quality_report(name)
+            quality[name] = prepared.quality_report(name, served[name][0] if name in served else None)
         except Exception as exc:  # a broken status file must not stop the lookup
             log.warning("prepared lookup: %s quality unreadable: %s", name, type(exc).__name__)
     try:
@@ -265,6 +279,7 @@ def lookup_prepared(lat: float, lon: float, hours: int = 72, now=None) -> PointR
         sites.reset_index(drop=True),
         status,
         quality=quality,
+        available=available,
     )
 
 
@@ -272,11 +287,18 @@ def daily_air(hourly: pd.DataFrame, tz: str) -> pd.DataFrame:
     """Per local day: the highest 24-hour mean of PM2.5, PM10 and NO2, and the maximum 8-hour O3 mean.
 
     These are the averaging periods of the WHO guidelines; single hours only rank hours.
+    Column n_hours: the hours of that local date with a value for every air variable (all of the run,
+    not only the requested window).
     """
     air = default_cells(hourly)
     air = air[air["source"] == "cams_global"]
     if air.empty:
         return pd.DataFrame()
+    present = air[air["value"].notna()].assign(
+        local_date=lambda d: d["valid_time_utc"].dt.tz_convert(tz).dt.date
+    )
+    per_var = present.groupby(["local_date", "variable"])["valid_time_utc"].nunique().unstack()
+    n_hours = per_var.reindex(columns=AIR).fillna(0).min(axis=1).astype(int).rename("n_hours")
     out = []
     for var in ("pm25_ugm3", "pm10_ugm3", "no2_ugm3"):
         m = mean_24h(air, var)
@@ -287,4 +309,4 @@ def daily_air(hourly: pd.DataFrame, tz: str) -> pd.DataFrame:
     o3 = max_8h_mean(air, "o3_ugm3", tz)
     if not o3.empty:
         out.append(o3.set_index("local_date")["value"].rename("o3_ugm3_max_mean8h"))
-    return pd.concat(out, axis=1).round(1) if out else pd.DataFrame()
+    return pd.concat([*out, n_hours], axis=1).round(1) if out else pd.DataFrame()

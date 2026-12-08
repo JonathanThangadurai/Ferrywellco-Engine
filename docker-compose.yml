@@ -14,9 +14,12 @@
 #
 # GOTIME_SERVING_MODE (guidance | conditions | both) goes in gotime.env so the api and the monitor agree.
 
+# Image: gotime:<commit> while deploy/release.sh starts a release, then tagged gotime:current, which a
+# plain `docker compose up -d` and a reboot use. Data, key records and job state are bind mounts below
+# (GOTIME_DATA, GOTIME_ETC/keys): replacing a container keeps them.
 x-app: &app
   build: .
-  image: gotime:latest
+  image: gotime:${GOTIME_TAG:-current}
   restart: unless-stopped
   env_file: ${GOTIME_ETC:-/etc/gotime}/gotime.env
   read_only: true

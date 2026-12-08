@@ -113,6 +113,9 @@ def prepare(run: pd.Timestamp | None = None, now=None, max_lead: int = MAX_LEAD)
     work = raw_dir() / NAME
     with httpx.Client(timeout=300, follow_redirects=True) as http:
         run = utc(run) if run is not None else latest_run(http, now)
+        if done := prepared.published(NAME, run):  # never rewrite a run a request may be reading
+            log.info("SMN WRF %s already prepared", run)
+            return done
         work = work / f"{run:%Y%m%d%H}"
         work.mkdir(parents=True, exist_ok=True)
         leads, missing, problems, downloaded = list(range(max_lead + 1)), [], [], 0
@@ -254,9 +257,10 @@ def nearest_point(lat2d, lon2d, lat: float, lon: float) -> tuple[int, int, float
     return int(i), int(j), float(dist[i, j])
 
 
-def read_point(loc_id: str, loc: dict, now=None) -> Batch:
-    """Canonical rows at the grid point nearest to the location, from the newest prepared run."""
-    path, run = prepared.newest(NAME, MAX_AGE, now)
+def read_point(loc_id: str, loc: dict, now=None, store: tuple | None = None) -> Batch:
+    """Canonical rows at the grid point nearest to the location, from one prepared run: `store`
+    (path, run time) as resolved by the caller, else the newest. The file is opened once."""
+    path, run = store or prepared.newest(NAME, MAX_AGE, now)
     with h5py.File(path, "r") as f:
         i, j, dist = nearest_point(f["lat"][:], f["lon"][:], loc["lat"], loc["lon"])
         if dist > MAX_CELL_DISTANCE_KM:

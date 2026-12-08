@@ -4,6 +4,11 @@ Used by `gotime-data prepare smn_wrf` and `gotime-data prepare cams_global`. Eac
 <root>/prepared/<source>/ under the run time (YYYYMMDDHH), newest run plus one spare. A point lookup
 reads the newest run; the three exceptions below tell the caller why it cannot, so it can fall back.
 
+One generation per request: a reader resolves the newest run once (newest) and reads only that path;
+retention (remove_old) deletes a superseded run only when the run that replaced it was published more
+than RETENTION_GRACE ago, so a run is never deleted while a request that picked it can still be reading.
+A run already published is never written again (the prepare commands return it as is).
+
 Quality gate: a run is published (renamed from .partial to its final name) only when every hour and
 every required variable has values. Otherwise the previous run stays in use and the rejection is
 recorded in <root>/prepared/<source>/status.json. Each published run carries its own quality record
@@ -13,6 +18,7 @@ recorded in <root>/prepared/<source>/status.json. Each published run carries its
 import json
 import logging
 import shutil
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -23,6 +29,8 @@ from .sources._common import now_utc
 log = logging.getLogger(__name__)
 
 KEEP_RUNS = 2  # newest run plus one spare
+# A request reads one run within a second; 10 minutes is far beyond any request (and the client timeout).
+RETENTION_GRACE_S = 600
 
 
 class NotPrepared(RuntimeError):
@@ -71,11 +79,28 @@ def newest(source: str, max_age: pd.Timedelta, now=None) -> tuple[Path, pd.Times
     return path, run
 
 
-def remove_old(source: str) -> None:
-    """Keep the newest KEEP_RUNS runs, delete the rest."""
-    for path in runs(source)[:-KEEP_RUNS]:
+def published(source: str, run: pd.Timestamp) -> Path | None:
+    """The published run with this run time, if any (a run is never published twice)."""
+    return next((p for p in runs(source) if run_time(p) == run), None)
+
+
+def remove_old(source: str, now_s: float | None = None) -> list[str]:
+    """Keep the newest KEEP_RUNS runs; delete older ones, but only once the run that superseded each was
+    published more than RETENTION_GRACE_S ago (a request that picked it has finished by then). A run
+    kept for that reason is deleted by the next call. Returns the names deleted."""
+    now_s = time.time() if now_s is None else now_s
+    found, removed = runs(source), []
+    for k, path in enumerate(found[:-KEEP_RUNS]):
+        successor = found[k + 1]  # the run that replaced `path` as the newest
+        if now_s - successor.stat().st_mtime < RETENTION_GRACE_S:
+            log.info(
+                "%s: kept old run %s (replaced less than %d s ago)", source, path.name, RETENTION_GRACE_S
+            )
+            continue
         shutil.rmtree(path) if path.is_dir() else path.unlink()
+        removed.append(path.name)
         log.info("%s: removed old prepared run %s", source, path.name)
+    return removed
 
 
 def passed(hours: int, variables: list[str], cities: list[str]) -> dict:
@@ -166,15 +191,19 @@ def gate(source: str, run: pd.Timestamp, problems: list[str]) -> None:
         raise QualityFailed(f"{source} {run:%Y-%m-%d %H}z not published: " + "; ".join(problems))
 
 
-def quality_report(source: str) -> dict:
-    """Quality of the newest published run, and the last rejected run if it is newer (for source status)."""
-    found = runs(source)
-    out = {"run_quality": run_quality(found[-1])["status"]} if found else {}
+def quality_report(source: str, served: Path | None = None) -> dict:
+    """Quality of the run a request read (`served`; default the newest published run), and the last
+    rejected run if it is newer (for source status). Pass the path the request read, so status and data
+    describe the same generation even if a newer run is published meanwhile."""
+    if served is None:
+        found = runs(source)
+        served = found[-1] if found else None
+    out = {"run_quality": run_quality(served)["status"]} if served is not None else {}
     try:
         last = json.loads(_status_file(source).read_text())["last_attempt"]
     except (OSError, KeyError, ValueError):
         return out
     rejected = pd.Timestamp(last["run"])
-    if last["status"] == "rejected" and (not found or rejected > run_time(found[-1])):
+    if last["status"] == "rejected" and (served is None or rejected > run_time(served)):
         out["rejected_run"] = {"issue_time": rejected, "problems": last["problems"]}
     return out

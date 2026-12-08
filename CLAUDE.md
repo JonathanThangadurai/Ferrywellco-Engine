@@ -99,5 +99,11 @@ Target server: Hetzner VPS, 4 GB RAM, 40 GB disk.
   re-checked at scheduler start. Climate out of the scheduler: container `climate` (`gotime-ops climate
   --weekly`, 45 min hard budget). Heartbeats per job: HC_PING_PREPARE_SMN/CAMS/CLIMATE. Conditions-mode
   `/v1/ready` and the monitor check every showcase city. Showcase server deploy waits for this PR.
+- [ ] Demo readiness (branch `demo-readiness`, on top of `showcase-gate`; PR open): API 0.4.0. /v1/conditions
+  time semantics (available_from/until_utc per source, no hours past the newest run, daily n_hours/complete)
+  and `coverage` per data product; one run per source per request, retention grace 10 min, published runs
+  never rewritten; `deploy/release.sh` (env check, build, ready + Newman smoke, rollback; image
+  gotime:current); `gotime-ops offsite-copy`; Caddy log filter; `scripts/load_test.py` for /v1/conditions;
+  conditions mode skips the city forecast cycle jobs.
 - Later, separate branches: latest_complete_cycles fallback bug with the EEA fix; snapshot IDs and ETags on the
   guidance path; scheduler state model for the existing cycle jobs; off-server backups and release workflow.
