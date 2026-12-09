@@ -4,9 +4,10 @@
 
 Writes, from the prepared stores (as /v1/conditions; nothing is downloaded):
   route.json   the sample road loop (config/sample_route_buenos_aires.geojson, a synthetic route on public
-               avenues) evaluated for every whole-hour start in the next 48 h at 27 km/h
-               (gotime_data/route.py): per start a summary (mean/max WBGT, max headwind, rain) and the
-               values per 2 km sample
+               avenues) evaluated for every whole-hour start in the next 48 h (gotime_data/route.py): per
+               start a summary (mean/max WBGT, max headwind, rain) and the values per 2 km sample.
+               `starts` is at 27 km/h (as before); `starts_by_speed` holds the same start times at each of
+               `speeds_kmh` (22, 27, 32), same structure; its "27" entry equals `starts`
   cities.json  the /v1/conditions body for each showcase city (config/showcase_cities.yaml)
 Both carry the SMN and CAMS run times and the attribution. Null is a missing value, never 0.
 """
@@ -28,7 +29,8 @@ from gotime_data.sources import cams_global, smn_wrf  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 ROUTE = ROOT / "config" / "sample_route_buenos_aires.geojson"
-SPEED_KMH = 27.0
+SPEED_KMH = 27.0  # `starts`
+SPEEDS_KMH = (22, 27, 32)  # `starts_by_speed`; a slower ride reaches further past the end of the forecast
 STARTS_H = 48
 PER_SAMPLE = ["t2m_c", "rh2m_pct", "wind10m_ms", "wind10m_dir_deg", "headwind_ms", "precip_mm", "wbgt_c"]
 
@@ -71,20 +73,9 @@ def route_snapshot(now, settings) -> dict:
     samples = route.resample(route.read_route(ROUTE))
     tables = route.lookup(samples, now=now)
     first = pd.Timestamp(now).tz_convert("America/Argentina/Buenos_Aires").ceil("h")
-    starts = []
-    for k in range(STARTS_H):
-        start = first + pd.Timedelta(hours=k)
-        ride = route.evaluate(samples, tables, start, SPEED_KMH)
-        starts.append(
-            {
-                "start": start.isoformat(),
-                "summary": route.summary(ride),
-                "per_sample": {
-                    "passing_time": [t.strftime("%Y-%m-%dT%H:%M%z") for t in ride["passing_time"]],
-                    **{c: [clean(float(v)) for v in ride[c]] for c in PER_SAMPLE},
-                },
-            }
-        )
+    start_times = [first + pd.Timedelta(hours=k) for k in range(STARTS_H)]
+    by_speed = {str(v): rides(samples, tables, start_times, v) for v in SPEEDS_KMH}
+    starts = rides(samples, tables, start_times, SPEED_KMH)
     return header(now, settings) | {
         "route": {
             "name": meta["properties"]["name"],
@@ -103,7 +94,28 @@ def route_snapshot(now, settings) -> dict:
             ],
         },
         "starts": starts,
+        "speeds_kmh": list(SPEEDS_KMH),
+        "starts_by_speed": by_speed,
     }
+
+
+def rides(samples, tables, start_times, speed_kmh) -> list[dict]:
+    """One entry per start time at one speed: start, summary and the values per sample
+    (route.evaluate / route.summary; the lookups in `tables` are shared by every start and speed)."""
+    out = []
+    for start in start_times:
+        ride = route.evaluate(samples, tables, start, speed_kmh)
+        out.append(
+            {
+                "start": start.isoformat(),
+                "summary": route.summary(ride),
+                "per_sample": {
+                    "passing_time": [t.strftime("%Y-%m-%dT%H:%M%z") for t in ride["passing_time"]],
+                    **{c: [clean(float(v)) for v in ride[c]] for c in PER_SAMPLE},
+                },
+            }
+        )
+    return out
 
 
 def cities_snapshot(now, settings) -> dict:

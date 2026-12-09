@@ -109,6 +109,6 @@ Target server: Hetzner VPS, 4 GB RAM, 40 GB disk.
   `PSFC` (older stores still served; `prepare smn_wrf --replace`); hourly `wind10m_dir_deg` and `wbgt_c`
   (`gotime_data/wbgt.py`, Liljegren 2008, FAO-56 wind with 0.5 m/s floor, Erbs split; checked against
   thermofeel, test-only; `docs/wbgt.md`); route lookup `gotime_data/route.py` + `gotime-data route` (no
-  endpoint); `scripts/demo_snapshot.py`; sample loop `config/sample_route_buenos_aires.geojson` (synthetic).
+  endpoint); `scripts/demo_snapshot.py` (route at 22/27/32 km/h: `starts_by_speed`); sample loop `config/sample_route_buenos_aires.geojson` (synthetic).
 - Later, separate branches: latest_complete_cycles fallback bug with the EEA fix; snapshot IDs and ETags on the
   guidance path; scheduler state model for the existing cycle jobs; off-server backups and release workflow.
