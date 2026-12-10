@@ -42,6 +42,13 @@ uv run pytest                             # no network; small saved fixtures in 
 uv run ruff check .
 ```
 
+**Demo snapshot** (`scripts/demo_snapshot.py`, default `~/gotime-data-local/demo-snapshot/`): `cities.json` holds
+the `/v1/conditions` body of each showcase city; `route.json` holds the sample loop for every whole-hour start
+in the next 48 h. `starts` is at 27 km/h; `speeds_kmh` (22, 27, 32) and `starts_by_speed` give the same start
+times at each speed, same structure (`"27"` equals `starts`). A slower ride reaches further past the end of the
+forecast: those samples are null, never 0, and counted in `summary.samples_without_weather`. Both files carry
+the SMN and CAMS run times and the attribution; rerun after each `prepare` to refresh them.
+
 ### API (stage D)
 
 ```
