@@ -40,7 +40,9 @@ def fake_file(lead: int, empty_t2: str | None = None) -> bytes:
             "magViento10": (("time", "y", "x"), field * 4),
             "PP": (("time", "y", "x"), field * (0 if lead == 0 else 0.5)),
             "ACSWDNB": (("time", "y", "x"), field * 3600 * 100 * lead),  # 100 W/m2 every hour
-            "PSFC": (("time", "y", "x"), field * 1000),  # not one of ours: must not be stored
+            "dirViento10": (("time", "y", "x"), field * 270),  # wind from the west
+            "PSFC": (("time", "y", "x"), field * 1010),
+            "SMOIS": (("time", "y", "x"), field * 0.3),  # not one of ours: must not be stored
         },
         coords={
             "time": ("time", [float(lead)]),
@@ -96,7 +98,7 @@ def test_prepare_writes_a_tiled_store_and_deletes_the_raw_files(storage, bucket)
     path = prepare()
     assert path == smn_wrf.store_path(RUN) and path.exists()
     with h5py.File(path) as f:
-        assert set(smn_wrf.VARIABLES) <= set(f) and "PSFC" not in f
+        assert set(smn_wrf.VARIABLES) <= set(f) and "SMOIS" not in f
         assert f["T2"].shape == (LEADS + 1, 20, 15) and f["T2"].chunks == (LEADS + 1, 20, 15)
         assert f["lead"][:].tolist() == list(range(LEADS + 1))
         assert f.attrs["bytes_downloaded"] > 0
@@ -215,3 +217,40 @@ def test_keeps_the_newest_run_plus_one_spare(storage, bucket):
         prepare(run)
         age_prepared_runs("smn_wrf")  # published 12 h apart, as in operation
     assert [p.stem for p in prepared.runs("smn_wrf")] == [f"{r:%Y%m%d%H}" for r in runs[1:]]
+
+
+def test_wind_direction_and_surface_pressure_are_read(storage, bucket):
+    prepare()
+    df = smn_wrf.read_point("point", BA, now=RUN).hourly
+    by_var = df.groupby("variable")["value"]
+    assert by_var.get_group("wind10m_dir_deg").eq(270).all()
+    assert by_var.get_group("psfc_hpa").eq(1010).all()
+
+
+def strip_added_variables(path):
+    """Make a store look like one written before dirViento10 and PSFC were kept."""
+    with h5py.File(path, "r+") as f:
+        for var in smn_wrf.ADDED_LATER:
+            del f[var]
+
+
+def test_a_store_from_before_the_new_variables_is_still_served_and_passes_the_recheck(storage, bucket):
+    path = prepare()
+    strip_added_variables(path)
+    short_run = f"{LEADS + 1} of {smn_wrf.MAX_LEAD + 1} hours"  # the test run has 4 hours; nothing else
+    assert smn_wrf.check_store(path) == [short_run]
+    df = smn_wrf.read_point("point", BA, now=RUN).hourly
+    assert not {"wind10m_dir_deg", "psfc_hpa"} & set(df["variable"])  # no rows, never zeros
+    assert df.loc[df["variable"] == "t2m_c", "value"].notna().all()
+
+
+def test_replace_prepares_a_published_run_again(storage, bucket):
+    path = prepare()
+    strip_added_variables(path)
+    assert smn_wrf.prepare(RUN, max_lead=LEADS) == path  # published: left as it is
+    with h5py.File(path) as f:
+        assert "PSFC" not in f
+    assert smn_wrf.prepare(RUN, max_lead=LEADS, replace=True) == path
+    with h5py.File(path) as f:
+        assert set(smn_wrf.VARIABLES) <= set(f)
+    assert not list(path.parent.glob("*.partial"))

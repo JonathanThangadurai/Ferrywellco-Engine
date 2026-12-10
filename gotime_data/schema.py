@@ -61,6 +61,8 @@ VARIABLES = {
     "td2m_c": "deg C, dew point at 2 m (KNMI stations: 1.5 m)",
     "rh2m_pct": "%, relative humidity at 2 m",
     "wind10m_ms": "m/s, wind speed at 10 m",
+    "wind10m_dir_deg": "deg, direction the 10 m wind blows FROM (0 = north, 90 = east)",
+    "psfc_hpa": "hPa, surface air pressure",
     "ssrd_wm2": "W/m2, mean downward solar radiation at the surface over the interval",
     "precip_mm": "mm, precipitation in the hour (KNMI observations, SMN WRF forecast)",
     "pm25_ugm3": "ug/m3, PM2.5",

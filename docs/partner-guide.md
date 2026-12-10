@@ -1,4 +1,4 @@
-# GOTime API: partner guide (sandbox, version 0.4.0)
+# GOTime API: partner guide (sandbox, version 0.5.0)
 
 > **Draft.** Request and response fields are still to agree with the partner (`openapi.yaml`; open questions: partner
 > integration). In the sandbox every answer is a **synthetic example, not guidance**: `mode` is
@@ -119,8 +119,8 @@ Response (shortened):
                "grid_points": [{"source": "smn_wrf", "lat": -34.604, "lon": -58.395, "distance_km": 1.5},
                                {"source": "cams_global", "lat": -34.8, "lon": -58.4, "distance_km": 22.3}]},
   "hourly": [{"time": "2026-12-05T17:00:00-03:00", "t2m_c": 28.9, "rh2m_pct": 17.9, "wind10m_ms": 2.4,
-              "ssrd_wm2": 406.6, "precip_mm": 0.0, "pm25_ugm3": 4.7, "pm10_ugm3": 5.6, "no2_ugm3": 4.8,
-              "o3_ugm3": 89.1}, "…"],
+              "wind10m_dir_deg": 41.0, "ssrd_wm2": 406.6, "precip_mm": 0.0, "wbgt_c": 21.7, "pm25_ugm3": 4.7,
+              "pm10_ugm3": 5.6, "no2_ugm3": 4.8, "o3_ugm3": 89.1}, "…"],
   "daily_air": [{"date": "2026-12-05", "pm25_ugm3_max_mean24h": 9.0, "pm10_ugm3_max_mean24h": 9.8,
                  "no2_ugm3_max_mean24h": 21.2, "o3_ugm3_max_mean8h": 92.0, "n_hours": 24, "complete": true}, "…"],
   "local_climate": {"status": "ok", "season": "Nov-Mar", "first_year": 2006, "last_year": 2025,
@@ -129,6 +129,7 @@ Response (shortened):
   "coverage": {"weather": {"source": "smn_wrf", "area": "argentina_domain"},
                "air_quality": {"source": "cams_global", "area": "argentina_domain"},
                "climate": {"source": "era5", "area": "showcase_cities"}},
+  "methods": {"wbgt_c": "Liljegren et al. (2008); wind 10 m->2 m FAO-56 log profile, at least 0.5 m/s; direct/diffuse Erbs et al. (1982)"},
   "data": {"status": "ok",
            "sources": [{"source": "smn_wrf", "status": "ok", "issue_time": "2026-12-05T12:00:00Z", "forecast_age_h": 8.0,
                         "run_quality": "passed", "available_from_utc": "2026-12-05T12:00:00Z",
@@ -143,6 +144,12 @@ Response (shortened):
 
 - **Units are in the field names.** `ssrd_wm2` is the mean solar radiation over the hour that starts at
   `time`, and `precip_mm` is the rain in that hour; the other hourly values are at `time`.
+- **Wind direction:** `wind10m_dir_deg` is the direction the wind blows FROM (0 = north, 90 = east).
+- **WBGT:** `wbgt_c` is the wet bulb globe temperature (deg C) outdoors in the sun, computed from the hour's
+  forecast temperature, humidity, wind, solar radiation and surface pressure (Liljegren et al. 2008;
+  `methods.wbgt_c`). It is an estimate of the environmental heat load at the place, not a measure of a
+  person: the same WBGT means different things for different people and efforts. It is `null` when one
+  of its inputs is missing, e.g. in the last forecast hour.
 - **Daily air** uses the WHO averaging periods: the highest 24-hour mean of PM2.5, PM10 and NO2 ending on
   that local date, and the maximum 8-hour mean of O3. `n_hours` says how many hours of that date the
   forecast run has; `complete` is `false` when it has fewer than the whole day (the first or last date of

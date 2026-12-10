@@ -52,6 +52,7 @@ dev = [
     "pytest>=8.0",
     "rfc3339-validator>=0.1.4",
     "ruff>=0.6",
+    "thermofeel==2.3.0",
 ]
 
 [tool.ruff]
